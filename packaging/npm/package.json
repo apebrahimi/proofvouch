@@ -1,0 +1,37 @@
+{
+  "name": "proofvouch",
+  "version": "0.1.0",
+  "mcpName": "io.github.apebrahimi/proofvouch",
+  "description": "Local offline Z3 SMT mathematical verification gate for TypeScript/Python contracts, PostgreSQL RLS, AWS IAM, and Kubernetes RBAC.",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/apebrahimi/proofvouch.git"
+  },
+  "homepage": "https://github.com/apebrahimi/proofvouch",
+  "bugs": "https://github.com/apebrahimi/proofvouch/issues",
+  "keywords": [
+    "formal-verification",
+    "z3",
+    "smt",
+    "contracts",
+    "postgresql",
+    "rls",
+    "iam",
+    "kubernetes",
+    "rbac",
+    "mcp",
+    "claude-code",
+    "cursor",
+    "antigravity"
+  ],
+  "bin": {
+    "proofvouch": "bin/proofvouch.js"
+  },
+  "files": [
+    "bin/proofvouch.js"
+  ],
+  "engines": {
+    "node": ">=18.0.0"
+  }
+}

@@ -1,0 +1,19 @@
+cff-version: 1.2.0
+message: "If you cite proofvouch in research or benchmarks, please cite it as below."
+title: "proofvouch: Local Offline Z3 SMT Verification Gate for Code Contracts and Access Policies"
+type: software
+version: "0.1.0"
+date-released: "2026-12-19"
+license: "Apache-2.0"
+repository-code: "https://github.com/apebrahimi/proofvouch"
+authors:
+  - alias: "apebrahimi"
+    website: "https://github.com/apebrahimi"
+keywords:
+  - formal-verification
+  - smt
+  - z3
+  - row-level-security
+  - iam
+  - kubernetes-rbac
+  - mcp

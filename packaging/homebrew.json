@@ -1,0 +1,13 @@
+{
+  "class_name": "Proofvouch",
+  "desc": "Local offline Z3 SMT verification gate for code contracts and access policies",
+  "license": "Apache-2.0",
+  "depends_on": [
+    "z3"
+  ],
+  "test_lines": [
+    "assert_match \"proofvouch #{version}\", shell_output(\"#{bin}/proofvouch --version\")",
+    "(testpath/\"calc.py\").write(\"def add_pos(a: int, b: int) -> int:\\n    # @requires a >= 0 and b >= 0\\n    # @ensures result >= a\\n    return a + b\\n\")",
+    "assert_match \"PROVED\", shell_output(\"#{bin}/proofvouch verify #{testpath}/calc.py\")"
+  ]
+}

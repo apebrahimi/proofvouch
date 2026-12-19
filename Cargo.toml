@@ -1,0 +1,37 @@
+[package]
+name = "proofvouch"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.98"
+license = "Apache-2.0"
+authors = ["apebrahimi"]
+description = "Local offline Z3 SMT mathematical verification gate for TypeScript/Python contracts, PostgreSQL RLS, AWS IAM, and Kubernetes RBAC."
+repository = "https://github.com/apebrahimi/proofvouch"
+readme = "README.md"
+keywords = ["formal-verification", "z3", "smt", "security", "mcp"]
+categories = ["command-line-utilities", "development-tools"]
+
+[dependencies]
+hex = "0.4"
+oxc_allocator = "0.163.0"
+oxc_ast = "0.163.0"
+oxc_parser = "0.163.0"
+oxc_span = "0.163.0"
+regex-automata = { version = "0.4.19", default-features = false, features = ["std", "syntax", "dfa-build", "dfa-search"] }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
+ruff_python_ast = "0.0.25"
+ruff_python_parser = "0.0.25"
+ruff_text_size = "0.0.25"
+saphyr = "0.4.1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+sqlparser = "0.64.0"
+toml = "1.2"
+zip = { version = "9", default-features = false, features = ["deflate"] }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true

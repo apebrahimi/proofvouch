@@ -1,0 +1,41 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 370" width="100%" role="img" aria-label="proofvouch empirical benchmark summary">
+  <rect x="0" y="0" width="760" height="370" rx="10" fill="#0d1117" stroke="#30363d" stroke-width="1"/>
+  <text x="24" y="32" fill="#e6edf3" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif" font-size="15" font-weight="600">proofvouch v0.1.0  |  80-Case Empirical Verification &amp; Latency Suite</text>
+  <text x="24" y="50" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif" font-size="11.5">20 TS/Py Contracts  +  20 PostgreSQL RLS  +  20 Static IAM JSON  +  20 Kubernetes RBAC YAML  (offline local Z3 5.5)</text>
+  <rect x="24" y="66" width="166" height="68" rx="8" fill="#161b22" stroke="#30363d"/>
+  <text x="36" y="88" fill="#8b949e" font-family="sans-serif" font-size="11">80-Case Detection F1</text>
+  <text x="36" y="116" fill="#3fb950" font-family="ui-monospace, monospace" font-size="19" font-weight="700">100.0%</text>
+  <text x="114" y="116" fill="#8b949e" font-family="ui-monospace, monospace" font-size="10.5">(48/48 TP)</text>
+  <rect x="204" y="66" width="166" height="68" rx="8" fill="#161b22" stroke="#30363d"/>
+  <text x="216" y="88" fill="#8b949e" font-family="sans-serif" font-size="11">Control False Positives</text>
+  <text x="216" y="116" fill="#58a6ff" font-family="ui-monospace, monospace" font-size="19" font-weight="700">0.0%</text>
+  <text x="276" y="116" fill="#8b949e" font-family="ui-monospace, monospace" font-size="10.5">(0/32 FP)</text>
+  <rect x="384" y="66" width="166" height="68" rx="8" fill="#161b22" stroke="#30363d"/>
+  <text x="396" y="88" fill="#8b949e" font-family="sans-serif" font-size="11">Fail-Closed Fault Gate</text>
+  <text x="396" y="116" fill="#79c0ff" font-family="ui-monospace, monospace" font-size="19" font-weight="700">5/5</text>
+  <text x="446" y="116" fill="#8b949e" font-family="ui-monospace, monospace" font-size="10.5">(exit 2)</text>
+  <rect x="564" y="66" width="172" height="68" rx="8" fill="#161b22" stroke="#30363d"/>
+  <text x="576" y="88" fill="#8b949e" font-family="sans-serif" font-size="11">Binary / Peak RSS</text>
+  <text x="576" y="116" fill="#d2a8ff" font-family="ui-monospace, monospace" font-size="14.5" font-weight="700">8.73 / 37.48 MB</text>
+  <text x="24" y="164" fill="#c9d1d9" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, sans-serif" font-size="12.5" font-weight="600">Measured Latency Distribution (lower is faster)</text>
+  <text x="24" y="199" fill="#c9d1d9" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, sans-serif" font-size="11.5">Hook non-target passthrough (P50)</text>
+  <rect x="290" y="186" width="330" height="18" rx="4" fill="#161b22"/>
+  <rect x="290" y="186" width="7" height="18" rx="4" fill="#2ea043"/>
+  <text x="632" y="199" fill="#e6edf3" font-family="ui-monospace, monospace" font-size="11.5">2.84 ms</text>
+  <text x="24" y="233" fill="#c9d1d9" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, sans-serif" font-size="11.5">Persistent Z3 obligation solve (P50)</text>
+  <rect x="290" y="220" width="330" height="18" rx="4" fill="#161b22"/>
+  <rect x="290" y="220" width="6" height="18" rx="4" fill="#3fb950"/>
+  <text x="632" y="233" fill="#e6edf3" font-family="ui-monospace, monospace" font-size="11.5">1.55 ms</text>
+  <text x="24" y="267" fill="#c9d1d9" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, sans-serif" font-size="11.5">Single-file end-to-end proof (P50)</text>
+  <rect x="290" y="254" width="330" height="18" rx="4" fill="#161b22"/>
+  <rect x="290" y="254" width="56" height="18" rx="4" fill="#58a6ff"/>
+  <text x="632" y="267" fill="#e6edf3" font-family="ui-monospace, monospace" font-size="11.5">23.79 ms</text>
+  <text x="24" y="301" fill="#c9d1d9" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, sans-serif" font-size="11.5">DFA minterm IAM/glob proof (P50)</text>
+  <rect x="290" y="288" width="330" height="18" rx="4" fill="#161b22"/>
+  <rect x="290" y="288" width="34" height="18" rx="4" fill="#79c0ff"/>
+  <text x="632" y="301" fill="#e6edf3" font-family="ui-monospace, monospace" font-size="11.5">14.44 ms</text>
+  <text x="24" y="335" fill="#c9d1d9" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, sans-serif" font-size="11.5">Raw Z3 QF_SLIA regex baseline (P50)</text>
+  <rect x="290" y="322" width="330" height="18" rx="4" fill="#161b22"/>
+  <rect x="290" y="322" width="320" height="18" rx="4" fill="#f85149"/>
+  <text x="632" y="335" fill="#e6edf3" font-family="ui-monospace, monospace" font-size="11.5">136.69 ms</text>
+</svg>

@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "proofvouch": {
+      "command": "proofvouch",
+      "args": [
+        "mcp"
+      ]
+    }
+  }
+}

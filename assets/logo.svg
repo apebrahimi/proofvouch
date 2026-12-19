@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="proofvouch logo">
+  <rect x="8" y="8" width="112" height="112" rx="24" fill="#0d1117" stroke="#58a6ff" stroke-width="4"/>
+  <path d="M64 24 L98 38 V64 C98 86 83 102 64 108 C45 102 30 86 30 64 V38 Z" fill="#161b22" stroke="#79c0ff" stroke-width="3.5"/>
+  <path d="M48 64 L59 75 L82 50" fill="none" stroke="#3fb950" stroke-width="7" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

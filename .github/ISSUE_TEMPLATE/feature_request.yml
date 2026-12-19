@@ -1,0 +1,16 @@
+name: Feature Request
+description: Propose a new SMT domain rule, language construct, or integration
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Use Case
+      description: Describe the verification obligation or language construct you want supported.
+    validations:
+      required: true
+  - type: textarea
+    id: fragment
+    attributes:
+      label: Decidability & SMT Encoding Notes
+      description: Optional notes on how the construct maps cleanly into decidable SMT-LIB2 theories.

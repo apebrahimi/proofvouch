@@ -1,0 +1,23 @@
+# proofvouch
+
+> Local, offline Z3 SMT formal verification gate, PreToolUse/PostToolUse hook, GitHub Action (SARIF 2.1.0), and stdio MCP server for TypeScript/JavaScript and Python pure-function contracts and refactor equivalence, PostgreSQL Row-Level Security (.sql), static IAM policies (.json), and Kubernetes RBAC manifests (.yaml). Requires zero AWS accounts, zero Supabase accounts, zero database servers, and zero network access.
+
+## Docs
+
+- [README](https://github.com/apebrahimi/proofvouch/blob/main/README.md): Quick start (leading with Python/TS verify-equiv and local PostgreSQL .sql), zero-cloud offline guarantee, installation, hooks, and MCP usage
+- [Architecture](https://github.com/apebrahimi/proofvouch/blob/main/docs/ARCHITECTURE.md): 3-tier SHA-256 Z3 5.5.0 wheel bootstrap, persistent z3 -in -smt2 worker pool, Zelkova-style DFA minterm partitioner, and pure-Rust domain frontends
+- [Fragments](https://github.com/apebrahimi/proofvouch/blob/main/docs/FRAGMENTS.md): Exact decidable SMT fragments (QF_LIA, QF_UF, QF_BV) and fail-closed OUT_OF_FRAGMENT boundaries
+- [Security Model](https://github.com/apebrahimi/proofvouch/blob/main/docs/SECURITY-MODEL.md): Threat model, fail-closed exit 2 invariant, in-process witness validation, and prompt-injection sanitization
+- [Benchmarks](https://github.com/apebrahimi/proofvouch/blob/main/docs/BENCHMARKS.md): Reproducible 80-case F1 (100.0%), 5/5 fault injection, 2.84 ms hook passthrough, 1.55 ms persistent Z3 solve, and 9.5x DFA minterm speedup
+
+## Machine-Readable Artifacts
+
+- [MCP Server Manifest](https://github.com/apebrahimi/proofvouch/blob/main/server.json): stdio MCP server definition (`proofvouch mcp`) exposing 7 verification tools
+- [Antigravity Plugin](https://github.com/apebrahimi/proofvouch/blob/main/.antigravity-plugin/plugin.json): Antigravity plugin bundle (PreToolUse hook, MCP server, rule, skill)
+- [Claude Code Plugin](https://github.com/apebrahimi/proofvouch/blob/main/.claude-plugin/plugin.json): Claude Code plugin and self-hosted marketplace manifest
+- [Gemini CLI Extension](https://github.com/apebrahimi/proofvouch/blob/main/gemini-extension.json): Gemini CLI extension manifest (`gemini extensions install`)
+- [Cursor Plugin](https://github.com/apebrahimi/proofvouch/blob/main/.cursor-plugin/plugin.json): Cursor plugin manifest (`afterFileEdit` hook, MCP server, skill)
+- [Agent Skill](https://github.com/apebrahimi/proofvouch/blob/main/skills/proofvouch/SKILL.md): Formal verification workflow and counterexample remediation guide (`npx skills add apebrahimi/proofvouch`)
+- [Config Schema](https://github.com/apebrahimi/proofvouch/blob/main/schemas/config.schema.json): JSON Schema for `.proofvouch.toml`
+- [Envelope Schema](https://github.com/apebrahimi/proofvouch/blob/main/schemas/envelope.schema.json): JSON Schema for CLI `--json` and MCP tool responses
+- [GitHub Action](https://github.com/apebrahimi/proofvouch/blob/main/action.yml): PR diff verification and SARIF 2.1.0 upload action

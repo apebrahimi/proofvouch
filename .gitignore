@@ -1,0 +1,11 @@
+/target/
+/dist/
+/packaging/pypi/dist/
+/packaging/pypi/build/
+/packaging/pypi/*.egg-info/
+/packaging/npm/*.tgz
+*.sarif
+.DS_Store
+__pycache__/
+*.pyc
+.venv/

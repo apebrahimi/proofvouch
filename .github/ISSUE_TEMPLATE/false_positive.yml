@@ -1,0 +1,23 @@
+name: False Positive / Counterexample Discrepancy
+description: Report a synthesized counterexample that does not reproduce at runtime
+labels: ["false-positive"]
+body:
+  - type: dropdown
+    id: domain
+    attributes:
+      label: Domain Engine
+      options:
+        - TypeScript / JavaScript Contracts
+        - Python Contracts
+        - PostgreSQL / Supabase RLS
+        - AWS IAM JSON
+        - Kubernetes RBAC YAML
+    validations:
+      required: true
+  - type: textarea
+    id: fixture
+    attributes:
+      label: Input File & Witness JSON
+      description: Include the input snippet and the witness JSON reported by proofvouch.
+    validations:
+      required: true

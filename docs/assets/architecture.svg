@@ -1,0 +1,82 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 780 330" width="100%" role="img" aria-label="proofvouch verification pipeline architecture">
+  <rect x="0" y="0" width="780" height="330" rx="10" fill="#0d1117" stroke="#30363d" stroke-width="1"/>
+  <text x="24" y="30" fill="#e6edf3" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif" font-size="15" font-weight="600">proofvouch Local Offline SMT Verification Architecture</text>
+  <text x="24" y="48" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif" font-size="11.5">Zero cloud accounts or network calls  |  Pure-Rust parsers  |  DFA minterm lowering  |  In-process witness validator</text>
+
+  <!-- Stage 1: Inputs & Fast Pre-Filter -->
+  <rect x="16" y="68" width="168" height="236" rx="8" fill="#161b22" stroke="#30363d"/>
+  <text x="100" y="90" text-anchor="middle" fill="#79c0ff" font-family="sans-serif" font-size="12" font-weight="600">1. Local Inputs</text>
+  <rect x="26" y="104" width="148" height="34" rx="5" fill="#0d1117" stroke="#30363d"/>
+  <text x="100" y="125" text-anchor="middle" fill="#c9d1d9" font-family="ui-monospace, monospace" font-size="10.2">.ts / .js / .py</text>
+  <rect x="26" y="146" width="148" height="34" rx="5" fill="#0d1117" stroke="#30363d"/>
+  <text x="100" y="167" text-anchor="middle" fill="#c9d1d9" font-family="ui-monospace, monospace" font-size="10.2">PostgreSQL .sql</text>
+  <rect x="26" y="188" width="148" height="34" rx="5" fill="#0d1117" stroke="#30363d"/>
+  <text x="100" y="209" text-anchor="middle" fill="#c9d1d9" font-family="ui-monospace, monospace" font-size="9.5">IAM .json / K8s .yaml</text>
+  <rect x="26" y="236" width="148" height="52" rx="5" fill="#122117" stroke="#2ea043"/>
+  <text x="100" y="256" text-anchor="middle" fill="#7ee787" font-family="sans-serif" font-size="10.5" font-weight="600">Fast Pre-Filter</text>
+  <text x="100" y="274" text-anchor="middle" fill="#8b949e" font-family="ui-monospace, monospace" font-size="9.5">&lt; 5ms passthrough</text>
+
+  <!-- Arrow 1->2 -->
+  <line x1="184" y1="186" x2="202" y2="186" stroke="#58a6ff" stroke-width="1.5"/>
+  <polygon points="202,186 195,182 195,190" fill="#58a6ff"/>
+
+  <!-- Stage 2: Pure-Rust Domain Frontends -->
+  <rect x="204" y="68" width="184" height="236" rx="8" fill="#161b22" stroke="#30363d"/>
+  <text x="296" y="90" text-anchor="middle" fill="#79c0ff" font-family="sans-serif" font-size="12" font-weight="600">2. Pure-Rust Frontends</text>
+  <rect x="214" y="104" width="164" height="42" rx="5" fill="#0d1117" stroke="#30363d"/>
+  <text x="296" y="122" text-anchor="middle" fill="#e6edf3" font-family="sans-serif" font-size="10.5" font-weight="600">Contracts &amp; verify-equiv</text>
+  <text x="296" y="138" text-anchor="middle" fill="#8b949e" font-family="ui-monospace, monospace" font-size="9.3">oxc + ruff | i53 &amp; div</text>
+
+  <rect x="214" y="154" width="164" height="42" rx="5" fill="#0d1117" stroke="#30363d"/>
+  <text x="296" y="172" text-anchor="middle" fill="#e6edf3" font-family="sans-serif" font-size="10.5" font-weight="600">PostgreSQL RLS Engine</text>
+  <text x="296" y="188" text-anchor="middle" fill="#8b949e" font-family="ui-monospace, monospace" font-size="9.3">Kleene 3VL + EXISTS</text>
+
+  <rect x="214" y="204" width="164" height="42" rx="5" fill="#0d1117" stroke="#30363d"/>
+  <text x="296" y="222" text-anchor="middle" fill="#e6edf3" font-family="sans-serif" font-size="10.5" font-weight="600">6-Layer IAM Engine</text>
+  <text x="296" y="238" text-anchor="middle" fill="#8b949e" font-family="ui-monospace, monospace" font-size="9.3">Missing-key + 128b CIDR</text>
+
+  <rect x="214" y="254" width="164" height="38" rx="5" fill="#0d1117" stroke="#30363d"/>
+  <text x="296" y="271" text-anchor="middle" fill="#e6edf3" font-family="sans-serif" font-size="10.5" font-weight="600">K8s RBAC Engine</text>
+  <text x="296" y="285" text-anchor="middle" fill="#8b949e" font-family="ui-monospace, monospace" font-size="9.3">saphyr + eval_helpers</text>
+
+  <!-- Arrow 2->3 -->
+  <line x1="388" y1="186" x2="406" y2="186" stroke="#58a6ff" stroke-width="1.5"/>
+  <polygon points="406,186 399,182 399,190" fill="#58a6ff"/>
+
+  <!-- Stage 3: DFA Minterm & Persistent Z3 Pool -->
+  <rect x="408" y="68" width="184" height="236" rx="8" fill="#161b22" stroke="#30363d"/>
+  <text x="500" y="90" text-anchor="middle" fill="#d2a8ff" font-family="sans-serif" font-size="12" font-weight="600">3. SMT-LIB2 + Z3 Pool</text>
+  <rect x="418" y="106" width="164" height="54" rx="5" fill="#0d1117" stroke="#30363d"/>
+  <text x="500" y="127" text-anchor="middle" fill="#e6edf3" font-family="sans-serif" font-size="10.5" font-weight="600">DFA Minterm Lowering</text>
+  <text x="500" y="145" text-anchor="middle" fill="#8b949e" font-family="ui-monospace, monospace" font-size="9.3">Glob/LIKE -&gt; QF_LIA</text>
+
+  <rect x="418" y="170" width="164" height="60" rx="5" fill="#0d1117" stroke="#30363d"/>
+  <text x="500" y="191" text-anchor="middle" fill="#e6edf3" font-family="sans-serif" font-size="10.5" font-weight="600">Persistent z3 -in -smt2</text>
+  <text x="500" y="207" text-anchor="middle" fill="#8b949e" font-family="ui-monospace, monospace" font-size="9.3">Option reset + Optimize</text>
+  <text x="500" y="221" text-anchor="middle" fill="#8b949e" font-family="ui-monospace, monospace" font-size="9.3">Watchdog + respawn</text>
+
+  <rect x="418" y="240" width="164" height="50" rx="5" fill="#0d1117" stroke="#30363d"/>
+  <text x="500" y="261" text-anchor="middle" fill="#e6edf3" font-family="sans-serif" font-size="10.5" font-weight="600">IR Model Validator</text>
+  <text x="500" y="277" text-anchor="middle" fill="#8b949e" font-family="ui-monospace, monospace" font-size="9.2">In-process witness check</text>
+
+  <!-- Arrow 3->4 -->
+  <line x1="592" y1="186" x2="610" y2="186" stroke="#58a6ff" stroke-width="1.5"/>
+  <polygon points="610,186 603,182 603,190" fill="#58a6ff"/>
+
+  <!-- Stage 4: Verdicts & Outputs -->
+  <rect x="612" y="68" width="152" height="236" rx="8" fill="#161b22" stroke="#30363d"/>
+  <text x="688" y="90" text-anchor="middle" fill="#79c0ff" font-family="sans-serif" font-size="12" font-weight="600">4. Gate Outputs</text>
+  <rect x="622" y="106" width="132" height="38" rx="5" fill="#122117" stroke="#2ea043"/>
+  <text x="688" y="129" text-anchor="middle" fill="#7ee787" font-family="ui-monospace, monospace" font-size="10.2" font-weight="600">UNSAT -&gt; PROVED</text>
+
+  <rect x="622" y="152" width="132" height="44" rx="5" fill="#2a1517" stroke="#f85149"/>
+  <text x="688" y="171" text-anchor="middle" fill="#ff7b72" font-family="ui-monospace, monospace" font-size="10" font-weight="600">SAT -&gt; WITNESS</text>
+  <text x="688" y="187" text-anchor="middle" fill="#ffa657" font-family="ui-monospace, monospace" font-size="9.3">hook exit 2</text>
+
+  <rect x="622" y="204" width="132" height="38" rx="5" fill="#271f12" stroke="#d29922"/>
+  <text x="688" y="227" text-anchor="middle" fill="#e3b341" font-family="ui-monospace, monospace" font-size="9.3" font-weight="600">OUT_OF_FRAGMENT</text>
+
+  <rect x="622" y="250" width="132" height="42" rx="5" fill="#0d1117" stroke="#30363d"/>
+  <text x="688" y="268" text-anchor="middle" fill="#c9d1d9" font-family="sans-serif" font-size="10">JSON | SARIF 2.1</text>
+  <text x="688" y="283" text-anchor="middle" fill="#8b949e" font-family="sans-serif" font-size="9.8">Hooks | MCP | .smt2</text>
+</svg>

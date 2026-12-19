@@ -1,0 +1,24 @@
+name: Bug Report
+description: Report a parser crash, CLI error, or incorrect verification result
+labels: ["bug"]
+body:
+  - type: input
+    id: version
+    attributes:
+      label: proofvouch and Z3 versions
+      placeholder: "proofvouch 0.1.0 / Z3 5.5.0 / macOS arm64"
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Minimal Reproducer
+      description: Paste the minimal .ts, .py, .sql, .json, or .yaml snippet that triggers the bug.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected vs Actual Verdict
+    validations:
+      required: true

@@ -1,0 +1,16 @@
+{
+  "name": "proofvouch",
+  "version": "0.1.0",
+  "description": "Local offline Z3 SMT formal verification gate for TypeScript/Python contracts, refactor equivalence, PostgreSQL RLS, IAM JSON, and Kubernetes RBAC YAML.",
+  "contextFileName": "rules/AGENTS.md",
+  "mcpServers": {
+    "proofvouch": {
+      "command": "npx",
+      "args": [
+        "-y",
+        "proofvouch",
+        "mcp"
+      ]
+    }
+  }
+}

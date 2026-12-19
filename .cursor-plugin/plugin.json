@@ -1,0 +1,23 @@
+{
+  "name": "proofvouch",
+  "version": "0.1.0",
+  "description": "Local offline Z3 SMT verification gate for TypeScript/Python contracts, refactor equivalence, PostgreSQL RLS, IAM JSON, and Kubernetes RBAC YAML.",
+  "author": {
+    "name": "apebrahimi",
+    "url": "https://github.com/apebrahimi"
+  },
+  "license": "Apache-2.0",
+  "keywords": [
+    "formal-verification",
+    "smt",
+    "z3",
+    "contracts",
+    "postgresql-rls",
+    "iam",
+    "kubernetes-rbac",
+    "mcp"
+  ],
+  "skills": "./skills",
+  "hooks": "./hooks/cursor-hooks.json",
+  "mcpServers": "./.mcp.json"
+}

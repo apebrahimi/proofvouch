@@ -1,0 +1,146 @@
+name: "proofvouch Z3 SMT Verification Gate"
+description: "Local offline Z3 SMT verification gate for TS/Python contracts, PostgreSQL RLS, AWS IAM, and Kubernetes RBAC."
+author: "apebrahimi"
+branding:
+  icon: "check-circle"
+  color: "blue"
+
+inputs:
+  version:
+    description: "proofvouch release tag (e.g. v0.1.0), or 'source' to build from checkout"
+    required: false
+    default: "v0.1.0"
+  path:
+    description: "File or directory path to verify"
+    required: false
+    default: "."
+  diff:
+    description: "Verify git HEAD diff for refactor equivalence and zero privilege widening (true/false)"
+    required: false
+    default: "true"
+  policy:
+    description: "Policy profile: strict, balanced, or audit"
+    required: false
+    default: "balanced"
+  offline:
+    description: "Require preinstalled/cached Z3 without wheel auto-download (true/false)"
+    required: false
+    default: "false"
+  sarif-file:
+    description: "Output SARIF 2.1.0 report file path"
+    required: false
+    default: "proofvouch.sarif"
+  upload-sarif:
+    description: "Upload SARIF report to GitHub Code Scanning (true/false)"
+    required: false
+    default: "false"
+
+outputs:
+  sarif-file:
+    description: "Path to generated SARIF 2.1.0 report"
+    value: ${{ inputs.sarif-file }}
+  exit-code:
+    description: "Exit code returned by proofvouch"
+    value: ${{ steps.run-proofvouch.outputs.exit_code }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Download and verify proofvouch binary
+      shell: bash
+      env:
+        PROOFVOUCH_VERSION: ${{ inputs.version }}
+      run: |
+        set -euo pipefail
+        if [ "$PROOFVOUCH_VERSION" = "source" ]; then
+          cargo build --release --manifest-path "${GITHUB_ACTION_PATH}/Cargo.toml"
+          EXT=""
+          case "$(uname -s)" in
+            MINGW*|MSYS*|CYGWIN*) EXT=".exe" ;;
+          esac
+          echo "PROOFVOUCH_BIN=${GITHUB_ACTION_PATH}/target/release/proofvouch${EXT}" >> "$GITHUB_ENV"
+          exit 0
+        fi
+
+        OS_RAW="$(uname -s)"
+        EXT=""
+        case "$OS_RAW" in
+          Linux*)  OS_NAME="linux" ;;
+          Darwin*) OS_NAME="darwin" ;;
+          MINGW*|MSYS*|CYGWIN*) OS_NAME="windows"; EXT=".exe" ;;
+          *) echo "Unsupported OS: $OS_RAW" >&2; exit 2 ;;
+        esac
+
+        ARCH_RAW="$(uname -m)"
+        case "$ARCH_RAW" in
+          x86_64|amd64) ARCH_NAME="amd64" ;;
+          arm64|aarch64)
+            if [ "$OS_NAME" = "windows" ]; then
+              ARCH_NAME="amd64"
+            else
+              ARCH_NAME="arm64"
+            fi
+            ;;
+          *) echo "Unsupported architecture: $ARCH_RAW" >&2; exit 2 ;;
+        esac
+
+        ASSET="proofvouch-${OS_NAME}-${ARCH_NAME}${EXT}"
+        BASE_URL="https://github.com/apebrahimi/proofvouch/releases/download/${PROOFVOUCH_VERSION}"
+        TMP_DIR="$(mktemp -d)"
+        curl -fsSL "${BASE_URL}/checksums.txt" -o "${TMP_DIR}/checksums.txt"
+        curl -fsSL "${BASE_URL}/${ASSET}" -o "${TMP_DIR}/${ASSET}"
+        EXPECTED_SHA="$(awk -v f="${ASSET}" '$2 == f { print $1 }' "${TMP_DIR}/checksums.txt")"
+        if [ -z "$EXPECTED_SHA" ]; then
+          echo "Checksum entry missing for ${ASSET}" >&2
+          exit 2
+        fi
+        if command -v sha256sum >/dev/null 2>&1; then
+          ACTUAL_SHA="$(sha256sum "${TMP_DIR}/${ASSET}" | awk '{ print $1 }')"
+        else
+          ACTUAL_SHA="$(shasum -a 256 "${TMP_DIR}/${ASSET}" | awk '{ print $1 }')"
+        fi
+        if [ "$ACTUAL_SHA" != "$EXPECTED_SHA" ]; then
+          echo "SHA-256 mismatch for ${ASSET}: expected ${EXPECTED_SHA}, got ${ACTUAL_SHA}" >&2
+          exit 2
+        fi
+        chmod +x "${TMP_DIR}/${ASSET}"
+        echo "PROOFVOUCH_BIN=${TMP_DIR}/${ASSET}" >> "$GITHUB_ENV"
+
+    - name: Run proofvouch verification
+      id: run-proofvouch
+      shell: bash
+      env:
+        INPUT_PATH: ${{ inputs.path }}
+        INPUT_DIFF: ${{ inputs.diff }}
+        INPUT_POLICY: ${{ inputs.policy }}
+        INPUT_OFFLINE: ${{ inputs.offline }}
+        INPUT_SARIF: ${{ inputs.sarif-file }}
+      run: |
+        set -euo pipefail
+        ARGS=(verify "$INPUT_PATH" --policy "$INPUT_POLICY" --sarif)
+        if [ "$INPUT_DIFF" = "true" ]; then
+          ARGS+=(--diff)
+        fi
+        if [ "$INPUT_OFFLINE" = "true" ]; then
+          ARGS+=(--offline)
+        fi
+        set +e
+        "$PROOFVOUCH_BIN" "${ARGS[@]}" > "$INPUT_SARIF"
+        RC=$?
+        set -e
+        echo "exit_code=${RC}" >> "$GITHUB_OUTPUT"
+        {
+          echo "### proofvouch Z3 Verification Check"
+          echo "- Policy: \`${INPUT_POLICY}\`"
+          echo "- Target: \`${INPUT_PATH}\` (diff=\`${INPUT_DIFF}\`)"
+          echo "- Exit code: \`${RC}\`"
+          echo "- SARIF report: \`${INPUT_SARIF}\`"
+        } >> "$GITHUB_STEP_SUMMARY"
+        exit "$RC"
+
+    - name: Upload SARIF to GitHub Code Scanning
+      if: always() && inputs.upload-sarif == 'true' && hashFiles(inputs.sarif-file) != ''
+      uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4
+      with:
+        sarif_file: ${{ inputs.sarif-file }}
+        category: proofvouch

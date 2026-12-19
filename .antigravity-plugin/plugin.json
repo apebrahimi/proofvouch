@@ -1,0 +1,33 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "proofvouch",
+  "displayName": "proofvouch",
+  "version": "0.1.0",
+  "description": "Local offline Z3 SMT verification gate for TypeScript/Python contracts, refactor equivalence, PostgreSQL RLS, IAM JSON, and Kubernetes RBAC YAML.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Prove mathematical equivalence between a baseline and refactored TypeScript or Python function with proofvouch",
+    "Verify a local PostgreSQL RLS migration file for cross-tenant leaks and UPDATE owner-hijack flaws",
+    "Audit static IAM JSON and Kubernetes RBAC YAML policies offline for privilege escalation counterexamples"
+  ],
+  "author": {
+    "name": "apebrahimi",
+    "url": "https://github.com/apebrahimi"
+  },
+  "homepage": "https://github.com/apebrahimi/proofvouch",
+  "repository": "https://github.com/apebrahimi/proofvouch",
+  "license": "Apache-2.0",
+  "keywords": [
+    "formal-verification",
+    "smt",
+    "z3",
+    "typescript",
+    "python",
+    "postgresql",
+    "rls",
+    "iam",
+    "rbac",
+    "security",
+    "mcp"
+  ]
+}

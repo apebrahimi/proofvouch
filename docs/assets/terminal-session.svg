@@ -1,0 +1,48 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 652" width="100%" role="img" aria-label="proofvouch live terminal session">
+  <defs>
+    <linearGradient id="pvTermBg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#0d1117"/>
+      <stop offset="100%" stop-color="#111823"/>
+    </linearGradient>
+  </defs>
+  <rect x="0" y="0" width="760" height="652" rx="10" fill="url(#pvTermBg)" stroke="#30363d" stroke-width="1"/>
+  <rect x="0" y="0" width="760" height="36" rx="10" fill="#161b22"/>
+  <rect x="0" y="24" width="760" height="12" fill="#161b22"/>
+  <line x1="0" y1="36" x2="760" y2="36" stroke="#30363d" stroke-width="1"/>
+  <circle cx="20" cy="18" r="5.5" fill="#ff5f56"/>
+  <circle cx="38" cy="18" r="5.5" fill="#ffbd2e"/>
+  <circle cx="56" cy="18" r="5.5" fill="#27c93f"/>
+  <text x="380" y="22" text-anchor="middle" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5">proofvouch v0.1.0  |  100% local offline Z3 verification</text>
+  <text x="20" y="56" fill="#7ee787" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.8" xml:space="preserve">$ proofvouch verify-equiv billing_v1.py billing_v2.py --hook-mode</text>
+  <text x="20" y="73" fill="#ff7b72" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.8" xml:space="preserve">[proofvouch] COUNTEREXAMPLE: Synthesized concrete counterexample or violation</text>
+  <text x="20" y="90" fill="#ff7b72" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.8" xml:space="preserve">    across 1 finding(s) (0/1 obligations proved).</text>
+  <text x="20" y="107" fill="#c9d1d9" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.8" xml:space="preserve">  obligation [contracts] split_fee (refactor_equivalence) -&gt; Counterexample (62.52</text>
+  <text x="20" y="124" fill="#c9d1d9" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.8" xml:space="preserve">    ms)</text>
+  <text x="20" y="141" fill="#ffa657" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.8" xml:space="preserve">  finding [CODE_EQUIVALENCE_DIVERGENCE | HIGH] Refactored function &#x27;split_fee&#x27; is</text>
+  <text x="20" y="158" fill="#ffa657" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.8" xml:space="preserve">    NOT mathematically equivalent to baseline (outputs or exception behavior</text>
+  <text x="20" y="175" fill="#ffa657" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.8" xml:space="preserve">    diverge) at /workspace/app/billing_v2.py:1:1</text>
+  <text x="20" y="192" fill="#ffa657" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.8" xml:space="preserve">    witness: {&quot;new_result&quot;:-1,&quot;old_result&quot;:0,&quot;total_cents&quot;:-1,&quot;ways&quot;:2}</text>
+  <text x="20" y="209" fill="#c9d1d9" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.8" xml:space="preserve">    remediation: Inspect `old_result` vs `new_result` on the synthesized</text>
+  <text x="20" y="226" fill="#c9d1d9" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.8" xml:space="preserve">    counterexample input.</text>
+  <text x="20" y="243" fill="#ff7b72" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.8" xml:space="preserve">[exit 2: Z3 counterexample blocked refactor]</text>
+  <text x="20" y="277" fill="#7ee787" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.8" xml:space="preserve">$ proofvouch verify pricing.ts</text>
+  <text x="20" y="294" fill="#79c0ff" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.8" xml:space="preserve">[proofvouch] PROVED: Proved 3/3 mathematical obligations within the supported SMT</text>
+  <text x="20" y="311" fill="#79c0ff" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.8" xml:space="preserve">    fragment.</text>
+  <text x="20" y="328" fill="#a5d6ff" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.8" xml:space="preserve">  obligation [contracts] applyDiscount (no_division_by_zero) -&gt; Proved (1.09 ms)</text>
+  <text x="20" y="345" fill="#a5d6ff" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.8" xml:space="preserve">  obligation [contracts] applyDiscount (ts_safe_integer_bounds) -&gt; Proved (2.04 ms)</text>
+  <text x="20" y="362" fill="#a5d6ff" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.8" xml:space="preserve">  obligation [contracts] applyDiscount (@ensures 0 &lt;= result &lt;= price_cents)</text>
+  <text x="20" y="379" fill="#a5d6ff" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.8" xml:space="preserve">    (postcondition) -&gt; Proved (2.71 ms)</text>
+  <text x="20" y="396" fill="#7ee787" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.8" xml:space="preserve">[exit 0: proved offline via Z3]</text>
+  <text x="20" y="430" fill="#7ee787" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.8" xml:space="preserve">$ proofvouch verify-rls 001_rls.sql</text>
+  <text x="20" y="447" fill="#79c0ff" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.8" xml:space="preserve">[proofvouch] PROVED: Proved 4/4 mathematical obligations within the supported SMT</text>
+  <text x="20" y="464" fill="#79c0ff" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.8" xml:space="preserve">    fragment.</text>
+  <text x="20" y="481" fill="#a5d6ff" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.8" xml:space="preserve">  obligation [rls] public.invoices (SELECT) (cross_tenant_isolation) -&gt; Proved</text>
+  <text x="20" y="498" fill="#a5d6ff" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.8" xml:space="preserve">    (0.97 ms)</text>
+  <text x="20" y="515" fill="#a5d6ff" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.8" xml:space="preserve">  obligation [rls] public.invoices (INSERT) (cross_tenant_isolation) -&gt; Proved</text>
+  <text x="20" y="532" fill="#a5d6ff" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.8" xml:space="preserve">    (0.75 ms)</text>
+  <text x="20" y="549" fill="#a5d6ff" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.8" xml:space="preserve">  obligation [rls] public.invoices (DELETE) (cross_tenant_isolation) -&gt; Proved</text>
+  <text x="20" y="566" fill="#a5d6ff" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.8" xml:space="preserve">    (0.72 ms)</text>
+  <text x="20" y="583" fill="#a5d6ff" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.8" xml:space="preserve">  obligation [rls] public.invoices.user_id (UPDATE)</text>
+  <text x="20" y="600" fill="#a5d6ff" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.8" xml:space="preserve">    (update_cannot_reassign_tenant_owner) -&gt; Proved (0.79 ms)</text>
+  <text x="20" y="617" fill="#7ee787" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.8" xml:space="preserve">[exit 0: PostgreSQL RLS proved offline]</text>
+</svg>

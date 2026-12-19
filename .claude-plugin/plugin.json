@@ -1,0 +1,27 @@
+{
+  "$schema": "https://json.schemastore.org/claude-code-plugin-manifest.json",
+  "name": "proofvouch",
+  "version": "0.1.0",
+  "description": "Local offline Z3 theorem-prover PreToolUse hook, MCP server, and skill for TypeScript/Python contracts and refactor equivalence, PostgreSQL RLS, IAM JSON, and Kubernetes RBAC YAML.",
+  "author": {
+    "name": "apebrahimi",
+    "url": "https://github.com/apebrahimi"
+  },
+  "homepage": "https://github.com/apebrahimi/proofvouch",
+  "repository": "https://github.com/apebrahimi/proofvouch",
+  "license": "Apache-2.0",
+  "keywords": [
+    "formal-verification",
+    "smt",
+    "z3",
+    "contracts",
+    "equivalence",
+    "postgresql-rls",
+    "iam",
+    "kubernetes-rbac",
+    "mcp",
+    "pretooluse"
+  ],
+  "hooks": "./hooks/claude-hooks.json",
+  "mcpServers": "./.mcp.json"
+}

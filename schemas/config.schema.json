@@ -1,0 +1,77 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/apebrahimi/proofvouch/blob/main/schemas/config.schema.json",
+  "title": "proofvouch Configuration (.proofvouch.toml)",
+  "description": "Schema for .proofvouch.toml workspace formal verification settings.",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "mode": {
+      "type": "string",
+      "enum": [
+        "strict",
+        "balanced",
+        "audit"
+      ],
+      "default": "balanced",
+      "description": "Policy enforcement mode. strict promotes warnings to non-zero exits; audit emits findings while exiting 0 outside --hook-mode."
+    },
+    "timeout_ms": {
+      "type": "integer",
+      "minimum": 50,
+      "maximum": 60000,
+      "default": 2000,
+      "description": "Per-obligation Z3 check-sat wall-clock timeout in milliseconds."
+    },
+    "optimize_timeout_ms": {
+      "type": "integer",
+      "minimum": 50,
+      "maximum": 30000,
+      "default": 1000,
+      "description": "Secondary Optimize pass timeout in milliseconds for minimal counterexample witness synthesis."
+    },
+    "rlimit": {
+      "type": "integer",
+      "minimum": 10000,
+      "default": 1500000,
+      "description": "Deterministic Z3 resource limit (:rlimit) per obligation."
+    },
+    "offline": {
+      "type": "boolean",
+      "default": false,
+      "description": "Forbid on-demand download of the SHA-256-verified Z3 5.5.0 wheel if system z3 is absent."
+    },
+    "ts_int_model": {
+      "type": "string",
+      "enum": [
+        "i53",
+        "unbounded"
+      ],
+      "default": "i53",
+      "description": "TypeScript integer arithmetic domain. i53 checks IEEE-754 Number.MAX_SAFE_INTEGER bounds (+/- 9007199254740991)."
+    },
+    "model_time_as_int": {
+      "type": "boolean",
+      "default": false,
+      "description": "Model PostgreSQL now()/CURRENT_TIMESTAMP as symbolic epoch integers rather than flagging RLS_VOLATILE_CALL."
+    },
+    "complete_snapshot": {
+      "type": "boolean",
+      "default": false,
+      "description": "Treat input Kubernetes RBAC manifests as a complete cluster snapshot so aggregationRule ClusterRoles resolve over matched labels."
+    },
+    "cross_check": {
+      "type": "boolean",
+      "default": false,
+      "description": "Cross-check SMT-LIB2 obligations with a local cvc5 binary alongside z3."
+    },
+    "ignore_rules": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "default": [],
+      "description": "Finding IDs to suppress in workspace runs."
+    }
+  }
+}

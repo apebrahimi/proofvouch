@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "hooks": {
+    "afterFileEdit": [
+      {
+        "command": "node ./scripts/run-hook.mjs --format cursor"
+      }
+    ]
+  }
+}

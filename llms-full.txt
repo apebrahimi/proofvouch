@@ -1,0 +1,54 @@
+# proofvouch (v0.1.0) - Complete Reference for Coding Agents
+
+`proofvouch` is a local, offline Z3 theorem-prover verification CLI, `PreToolUse`/`PostToolUse` hook, GitHub Action (SARIF 2.1.0), and `stdio` MCP server written in pure Rust.
+
+## Zero Cloud Accounts or Running Services
+
+`proofvouch` requires zero AWS accounts, zero Supabase accounts, zero running PostgreSQL servers, and zero network connections. Every engine parses local files (`.ts`, `.js`, `.py`, `.sql`, `.json`, `.yaml`) and lowers them to SMT-LIB2 (`QF_LIA`, `QF_UF`, `QF_BV`) solved locally via `z3 -in -smt2`.
+
+## CLI Commands
+
+- `proofvouch verify [path] [--diff] [--json|--sarif] [--hook-mode] [--offline] [--emit-smt2 <dir>]`
+- `proofvouch verify-equiv <old_file> <new_file> [--function <name>] [--json|--sarif] [--hook-mode]`
+- `proofvouch verify-rls <file.sql> [--baseline <old.sql>] [--model-time-as-int] [--json|--sarif]`
+- `proofvouch verify-iam <file.json> [--baseline <old.json>] [--json|--sarif]`
+- `proofvouch verify-rbac <file.yaml> [--baseline <old.yaml>] [--complete-snapshot] [--json|--sarif]`
+- `proofvouch emit-smt2 <path> <out_dir>`
+- `proofvouch hook [--hook-mode] [--format claude|cursor|antigravity]`
+- `proofvouch mcp`
+- `proofvouch doctor [--install-solver] [--offline] [--json]`
+
+## MCP Tools (`proofvouch mcp`)
+
+1. `verify_file(path, policy?, offline?)`
+2. `verify_diff(cwd?, policy?)`
+3. `verify_equiv(old_code, new_code, language: "ts"|"js"|"python", function_name?)`
+4. `verify_rls(sql?, path?, baseline_sql?, model_time_as_int?)`
+5. `verify_iam(json?, path?, baseline_json?)`
+6. `verify_rbac(yaml?, path?, baseline_yaml?, complete_snapshot?)`
+7. `emit_smt2(path, out_dir)`
+
+## Contract Annotation Syntax (`.ts`, `.js`, `.py`)
+
+Place `@requires <expr>` and `@ensures <expr>` in JSDoc (`/** ... */`), `//`, `#`, or Python docstrings (`"""..."""`). `result` refers to the return value inside `@ensures`.
+
+- Python integer division uses `//` and `%` (Euclidean floor toward `-infinity`).
+- TypeScript/JavaScript integer division uses `Math.trunc(a / b)` or `(a / b) | 0` and `%` (truncation toward `0`), and enforces IEEE-754 `i53` bounds (`[-9007199254740991, 9007199254740991]`) at every arithmetic node by default (`TS_UNSAFE_INT_OVERFLOW`).
+- Bare `/` outside `Math.trunc(... / ...)` returns `CONTRACT_AMBIGUOUS_FLOAT_DIV` (`exit 2`).
+
+## Key Finding Codes
+
+- **Contracts**: `CODE_DIV_BY_ZERO`, `TS_UNSAFE_INT_OVERFLOW`, `CODE_POSTCONDITION_VIOLATION`, `CODE_EQUIVALENCE_DIVERGENCE`, `CODE_BRANCH_EXHAUSTIVENESS_GAP`, `CODE_VACUOUS_PRECONDITION`, `CONTRACT_AMBIGUOUS_FLOAT_DIV`, `CODE_LOOP_INVARIANT_V02`, `CODE_OUT_OF_FRAGMENT`.
+- **PostgreSQL RLS**: `RLS_MISSING_ON_PUBLIC_TABLE`, `RLS_CROSS_TENANT_READ`, `RLS_CROSS_TENANT_WRITE`, `RLS_NULL_TENANT_BYPASS`, `RLS_UPDATE_OWNER_HIJACK`, `RLS_UNREVOKED_SECURITY_DEFINER`, `RLS_INVOKER_RECURSIVE_HELPER`, `RLS_VOLATILE_CALL`, `RLS_PRIVILEGE_WIDENING`, `RLS_DYNAMIC_SQL_OUT_OF_FRAGMENT`, `RLS_OUT_OF_FRAGMENT`.
+- **Static IAM**: `IAM_WILDCARD_ADMIN`, `IAM_PASSROLE_ESCALATION`, `IAM_PRIVILEGE_WIDENING`, `IAM_OUT_OF_FRAGMENT`.
+- **Kubernetes RBAC**: `K8S_WILDCARD_CLUSTER_ADMIN`, `K8S_SECRET_BULK_ACCESS`, `K8S_POD_EXEC_ESCALATION`, `K8S_WORKLOAD_CREATION_ESCALATION`, `K8S_RBAC_ESCALATE_BIND`, `K8S_IMPERSONATE_ESCALATION`, `K8S_CSR_APPROVAL_ESCALATION`, `K8S_TOKEN_REQUEST_ESCALATION`, `K8S_ADMISSION_WEBHOOK_TAMPER`, `K8S_NODE_PROXY_ESCALATION`, `K8S_BOGUS_SUBRESOURCE_WILDCARD`, `K8S_RESOURCENAMES_INEFFECTIVE_ON_CREATE`, `K8S_AGGREGATION_INCOMPLETE_SNAPSHOT`, `K8S_UNRENDERED_TEMPLATE`, `K8S_PRIVILEGE_WIDENING`.
+
+## Empirical Benchmark Summary (`v0.1.0`)
+
+- 80-Case Detection F1: `100.0%` (`48/48` TP, `0/32` FP across 20 cases per domain)
+- Fault-Injection Gate: `5/5` (`exit 2`)
+- Hook Non-Target Passthrough: `2.84 ms` P50 / `3.23 ms` P95
+- Persistent Z3 Obligation Solve: `1.55 ms` P50 / `8.44 ms` P95 (332 obligations)
+- Single-File Cold End-to-End Proof: `23.79 ms` P50
+- DFA Minterm (`QF_LIA`) vs Raw Z3 `QF_SLIA` Regex: `14.44 ms` vs `136.69 ms` (`9.5x` speedup)
+- Binary Size / Peak RSS: `8.73 MB` / `37.48 MB`

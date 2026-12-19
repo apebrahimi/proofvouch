@@ -1,0 +1,103 @@
+name: CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  hygiene-and-postgres-oracle:
+    name: hygiene & postgres-16-oracle
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: pv_test_password
+          POSTGRES_DB: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          components: rustfmt, clippy
+      - name: Install Z3, PostgreSQL client, and Go
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends z3 postgresql-client golang-go nodejs python3
+      - name: Lockstep version, schema & public hygiene check
+        run: python3 scripts/bump_version.py --check
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Run clippy
+        run: cargo clippy --all-targets -- -D warnings
+      - name: Run unit, 4-oracle conformance & 5-class fault injection tests
+        env:
+          DATABASE_URL: "postgresql://postgres:pv_test_password@127.0.0.1:5432/postgres"
+        run: cargo test --all-targets
+
+  matrix:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-latest
+          - ubuntu-24.04-arm
+          - macos-latest
+          - macos-15-intel
+          - windows-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          components: clippy
+      - name: Bootstrap SHA-256 verified Z3 5.5.0 wheel & run doctor
+        run: |
+          cargo build --release
+          ./target/release/proofvouch solver install
+          ./target/release/proofvouch doctor
+      - name: Run clippy and core library/fault-injection tests
+        run: |
+          cargo clippy --all-targets -- -D warnings
+          cargo test --lib
+          cargo test --test adversarial_fault_injection
+          cargo test --test contracts_suite
+          cargo test --test iam_rbac_suite
+          cargo test --test rls_realworld_suite
+
+  alpine-offline-smoke:
+    name: alpine-musl-offline-fail-closed
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          targets: x86_64-unknown-linux-musl
+      - name: Install musl-tools & build static musl binary
+        run: |
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends musl-tools
+          cargo build --release --target x86_64-unknown-linux-musl
+      - name: Verify fail-closed exit 2 inside Alpine container without Z3
+        run: |
+          set +e
+          docker run --rm -v "$PWD/target/x86_64-unknown-linux-musl/release/proofvouch:/usr/local/bin/proofvouch:ro" \
+            alpine:3.21 /usr/local/bin/proofvouch doctor --offline
+          RC=$?
+          set -e
+          test "$RC" -eq 2
