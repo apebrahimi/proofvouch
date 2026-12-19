@@ -20,35 +20,35 @@
 
 ## MCP Tools (`proofvouch mcp`)
 
-1. `verify_file(path, policy?, offline?)`
-2. `verify_diff(cwd?, policy?)`
-3. `verify_equiv(old_code, new_code, language: "ts"|"js"|"python", function_name?)`
+1. `verify_file(path, content?, policy?, offline?)`
+2. `verify_diff(path?, cwd?, policy?)`
+3. `verify_equiv(language: "typescript"|"ts"|"js"|"python"|"py", baseline_code|old_code, refactored_code|new_code, function_name?)`
 4. `verify_rls(sql?, path?, baseline_sql?, model_time_as_int?)`
-5. `verify_iam(json?, path?, baseline_json?)`
-6. `verify_rbac(yaml?, path?, baseline_yaml?, complete_snapshot?)`
-7. `emit_smt2(path, out_dir)`
+5. `verify_iam(policy_json|json?, path?, baseline_json?)`
+6. `verify_rbac(manifest_yaml|yaml?, path?, baseline_yaml?, complete_snapshot?)`
+7. `emit_smt2(path, content?, out_dir?)`
 
 ## Contract Annotation Syntax (`.ts`, `.js`, `.py`)
 
 Place `@requires <expr>` and `@ensures <expr>` in JSDoc (`/** ... */`), `//`, `#`, or Python docstrings (`"""..."""`). `result` refers to the return value inside `@ensures`.
 
-- Python integer division uses `//` and `%` (Euclidean floor toward `-infinity`).
-- TypeScript/JavaScript integer division uses `Math.trunc(a / b)` or `(a / b) | 0` and `%` (truncation toward `0`), and enforces IEEE-754 `i53` bounds (`[-9007199254740991, 9007199254740991]`) at every arithmetic node by default (`TS_UNSAFE_INT_OVERFLOW`).
-- Bare `/` outside `Math.trunc(... / ...)` returns `CONTRACT_AMBIGUOUS_FLOAT_DIV` (`exit 2`).
+- Python integer division uses `//` and `%` (Euclidean floor toward `-infinity`) or `int(a / b)` (truncation toward `0`).
+- TypeScript/JavaScript integer division uses `Math.trunc(a / b)` or `Math.floor(a / b)` and `%` in function bodies (and `trunc_div(a, b)` / `floor_div(a, b)` in `@requires`/`@ensures`), and enforces IEEE-754 `i53` bounds (`[-9007199254740991, 9007199254740991]`) at every arithmetic node by default (`TS_UNSAFE_INT_OVERFLOW`).
+- Bare `/` outside `Math.trunc(... / ...)` returns `CODE_FLOAT_DIVISION_FORBIDDEN` (`exit 2`).
 
 ## Key Finding Codes
 
-- **Contracts**: `CODE_DIV_BY_ZERO`, `TS_UNSAFE_INT_OVERFLOW`, `CODE_POSTCONDITION_VIOLATION`, `CODE_EQUIVALENCE_DIVERGENCE`, `CODE_BRANCH_EXHAUSTIVENESS_GAP`, `CODE_VACUOUS_PRECONDITION`, `CONTRACT_AMBIGUOUS_FLOAT_DIV`, `CODE_LOOP_INVARIANT_V02`, `CODE_OUT_OF_FRAGMENT`.
-- **PostgreSQL RLS**: `RLS_MISSING_ON_PUBLIC_TABLE`, `RLS_CROSS_TENANT_READ`, `RLS_CROSS_TENANT_WRITE`, `RLS_NULL_TENANT_BYPASS`, `RLS_UPDATE_OWNER_HIJACK`, `RLS_UNREVOKED_SECURITY_DEFINER`, `RLS_INVOKER_RECURSIVE_HELPER`, `RLS_VOLATILE_CALL`, `RLS_PRIVILEGE_WIDENING`, `RLS_DYNAMIC_SQL_OUT_OF_FRAGMENT`, `RLS_OUT_OF_FRAGMENT`.
-- **Static IAM**: `IAM_WILDCARD_ADMIN`, `IAM_PASSROLE_ESCALATION`, `IAM_PRIVILEGE_WIDENING`, `IAM_OUT_OF_FRAGMENT`.
-- **Kubernetes RBAC**: `K8S_WILDCARD_CLUSTER_ADMIN`, `K8S_SECRET_BULK_ACCESS`, `K8S_POD_EXEC_ESCALATION`, `K8S_WORKLOAD_CREATION_ESCALATION`, `K8S_RBAC_ESCALATE_BIND`, `K8S_IMPERSONATE_ESCALATION`, `K8S_CSR_APPROVAL_ESCALATION`, `K8S_TOKEN_REQUEST_ESCALATION`, `K8S_ADMISSION_WEBHOOK_TAMPER`, `K8S_NODE_PROXY_ESCALATION`, `K8S_BOGUS_SUBRESOURCE_WILDCARD`, `K8S_RESOURCENAMES_INEFFECTIVE_ON_CREATE`, `K8S_AGGREGATION_INCOMPLETE_SNAPSHOT`, `K8S_UNRENDERED_TEMPLATE`, `K8S_PRIVILEGE_WIDENING`.
+- **Contracts**: `CODE_DIV_BY_ZERO`, `TS_UNSAFE_INT_OVERFLOW`, `CODE_POSTCONDITION_VIOLATION`, `CODE_EQUIVALENCE_DIVERGENCE`, `CODE_BRANCH_EXHAUSTIVENESS_GAP`, `CODE_VACUOUS_PRECONDITION`, `CODE_FLOAT_DIVISION_FORBIDDEN`, `CODE_LOOP_INVARIANT_V02`, `CODE_UNSUPPORTED_CONSTRUCT`, `CODE_CONTRACT_PARSE_ERROR`.
+- **PostgreSQL RLS**: `RLS_TABLE_UNPROTECTED`, `RLS_TENANT_ISOLATION_BREACH`, `RLS_ANON_EXPOSURE`, `RLS_NULL_BYPASS`, `RLS_UPDATE_TENANT_HIJACK`, `RLS_USING_TRUE_WILDCARD`, `RLS_ORPHAN_RESTRICTIVE`, `RLS_VIEW_DEFINER_BYPASS`, `RLS_MATVIEW_BYPASS`, `RLS_SECDEF_MUTABLE_SEARCH_PATH`, `RLS_SECDEF_PUBLIC_EXECUTE`, `RLS_INVOKER_RECURSIVE_HELPER`, `RLS_TEMPORAL_PREDICATE`, `RLS_PRIVILEGE_WIDENING`, `RLS_DO_BLOCK_DYNAMIC_DDL`, `RLS_OPAQUE_HELPER_FUNCTION`, `RLS_UNSUPPORTED_SUBQUERY_FEATURE`, `RLS_COMPLEX_COLLECTION_OP`, `RLS_DYNAMIC_STRING_SPLIT`.
+- **Static IAM**: `IAM_WILDCARD_ADMIN`, `IAM_PUBLIC_RESOURCE_EXPOSURE`, `IAM_UNCONDITIONED_PASSROLE_ASSUMEROLE`, `IAM_NEGATED_CONDITION_MISSING_KEY_BYPASS`, `IAM_FOR_ALL_VALUES_EMPTY_BYPASS`, `IAM_NOT_PRINCIPAL_WITH_PB`, `IAM_PRIVILEGE_WIDENING`, `IAM_DYNAMIC_VAR_INTERPOLATION`, `IAM_CALLED_VIA_ORDERING`, `IAM_NOT_PRINCIPAL_AMBIGUOUS`, `IAM_EXTERNAL_AUTHZ_MECHANISM`.
+- **Kubernetes RBAC**: `K8S_WILDCARD_CLUSTER_ADMIN`, `K8S_PRIVESC_SECRETS_READ`, `K8S_PRIVESC_POD_EXEC_ATTACH`, `K8S_PRIVESC_WORKLOAD_CREATE`, `K8S_PRIVESC_RBAC_MUTATION`, `K8S_PRIVESC_IMPERSONATE`, `K8S_PRIVESC_NODE_PROXY_CSR`, `K8S_PRIVESC_TOKEN_REQUEST`, `K8S_PRIVESC_ADMISSION_WEBHOOK`, `K8S_PRIVESC_PERSISTENT_VOLUMES`, `K8S_INVALID_SUBRESOURCE_WILDCARD`, `K8S_RESOURCENAMES_INEFFECTIVE`, `K8S_NONRESOURCEURL_IN_NAMESPACED_ROLE`, `K8S_UNRESOLVED_AGGREGATION`, `K8S_UNRENDERED_TEMPLATE`, `K8S_PRIVILEGE_WIDENING`.
 
 ## Empirical Benchmark Summary (`v0.1.0`)
 
 - 80-Case Detection F1: `100.0%` (`48/48` TP, `0/32` FP across 20 cases per domain)
 - Fault-Injection Gate: `5/5` (`exit 2`)
-- Hook Non-Target Passthrough: `2.84 ms` P50 / `3.23 ms` P95
-- Persistent Z3 Obligation Solve: `1.55 ms` P50 / `8.44 ms` P95 (332 obligations)
-- Single-File Cold End-to-End Proof: `23.79 ms` P50
-- DFA Minterm (`QF_LIA`) vs Raw Z3 `QF_SLIA` Regex: `14.44 ms` vs `136.69 ms` (`9.5x` speedup)
-- Binary Size / Peak RSS: `8.73 MB` / `37.48 MB`
+- Hook Non-Target Passthrough: `2.61 ms` P50 / `2.93 ms` P95
+- Persistent Z3 Obligation Solve: `1.52 ms` P50 / `7.95 ms` P95 (338 obligations)
+- Single-File Cold End-to-End Proof: `20.16 ms` P50
+- DFA Minterm (`QF_LIA`) vs Raw Z3 `QF_SLIA` Regex: `13.53 ms` vs `134.90 ms` (`10.0x` speedup)
+- Binary Size / Peak RSS: `8.81 MB` / `39.28 MB`

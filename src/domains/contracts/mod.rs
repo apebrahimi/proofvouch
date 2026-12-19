@@ -77,6 +77,31 @@ pub fn verify_equiv_strs(
     pool: &SolverPool,
     cfg: &VerifyConfig,
 ) -> VerificationEnvelope {
+    verify_equiv_strs_with_mode(
+        file_label,
+        old_source,
+        new_source,
+        lang,
+        is_tsx,
+        target_fn_name,
+        true,
+        pool,
+        cfg,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn verify_equiv_strs_with_mode(
+    file_label: &str,
+    old_source: &str,
+    new_source: &str,
+    lang: ContractLang,
+    is_tsx: bool,
+    target_fn_name: Option<&str>,
+    strict_all_functions: bool,
+    pool: &SolverPool,
+    cfg: &VerifyConfig,
+) -> VerificationEnvelope {
     let old_fns =
         match parse_functions_for_label(&format!("{file_label}@old"), old_source, lang, is_tsx) {
             Ok(f) => f,
@@ -100,7 +125,15 @@ pub fn verify_equiv_strs(
             )
         }
     };
-    verify_functions_equivalence(file_label, &old_fns, &new_fns, target_fn_name, pool, cfg)
+    verify_functions_equivalence(
+        file_label,
+        &old_fns,
+        &new_fns,
+        target_fn_name,
+        strict_all_functions,
+        pool,
+        cfg,
+    )
 }
 
 pub fn verify_contracts_path(

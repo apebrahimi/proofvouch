@@ -205,6 +205,11 @@ fn tokenize_contract(src: &str) -> Result<Vec<Tok>, ContractParseError> {
             i += 2;
             continue;
         }
+        if src[i..].starts_with("=>") {
+            out.push(Tok::Impl);
+            i += 2;
+            continue;
+        }
         if src[i..].starts_with("!=") {
             out.push(Tok::Ne);
             i += 2;

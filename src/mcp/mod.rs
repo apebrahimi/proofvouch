@@ -189,7 +189,8 @@ fn tool_definitions() -> Value {
                 "properties": {
                     "path": { "type": "string", "description": "Path to file or directory to verify (or virtual filename such as 'pricing.ts' when `content` is supplied)." },
                     "content": { "type": "string", "description": "Optional inline file content to verify without reading disk." },
-                    "policy": { "type": "string", "enum": ["strict", "balanced", "audit"], "default": "balanced" }
+                    "policy": { "type": "string", "enum": ["strict", "balanced", "audit"], "default": "balanced" },
+                    "offline": { "type": "boolean", "description": "Disable Z3 wheel auto-download and require cached or system z3." }
                 },
                 "required": ["path"]
             },
@@ -205,6 +206,7 @@ fn tool_definitions() -> Value {
                 "additionalProperties": false,
                 "properties": {
                     "path": { "type": "string", "description": "Workspace directory or specific modified file path. Defaults to current working directory." },
+                    "cwd": { "type": "string", "description": "Alias for `path` (workspace root directory)." },
                     "policy": { "type": "string", "enum": ["strict", "balanced", "audit"], "default": "balanced" }
                 }
             },
@@ -257,6 +259,7 @@ fn tool_definitions() -> Value {
                 "additionalProperties": false,
                 "properties": {
                     "policy_json": { "type": "string", "description": "Inline IAM policy or bundle JSON (omit if `path` is used)." },
+                    "json": { "type": "string", "description": "Alias for `policy_json`." },
                     "path": { "type": "string", "description": "Path to .json IAM policy or bundle file (omit if `policy_json` is used)." },
                     "baseline_json": { "type": "string", "description": "Optional baseline IAM policy JSON for privilege-widening proof." }
                 }
@@ -273,6 +276,7 @@ fn tool_definitions() -> Value {
                 "additionalProperties": false,
                 "properties": {
                     "manifest_yaml": { "type": "string", "description": "Inline Kubernetes RBAC YAML manifest (omit if `path` is used)." },
+                    "yaml": { "type": "string", "description": "Alias for `manifest_yaml`." },
                     "path": { "type": "string", "description": "Path to .yaml/.yml Kubernetes RBAC manifest (omit if `manifest_yaml` is used)." },
                     "baseline_yaml": { "type": "string", "description": "Optional baseline YAML manifest for privilege-widening proof." },
                     "complete_snapshot": { "type": "boolean", "default": false }
@@ -318,6 +322,9 @@ fn handle_tool_call(id: Value, params: &Value, base_cfg: &VerifyConfig) -> Value
     if let Some(cs) = args.get("complete_snapshot").and_then(Value::as_bool) {
         cfg.complete_snapshot = cs;
     }
+    if let Some(off) = args.get("offline").and_then(Value::as_bool) {
+        cfg.offline = off;
+    }
 
     match tool_name {
         "verify_file" => {
@@ -334,6 +341,7 @@ fn handle_tool_call(id: Value, params: &Value, base_cfg: &VerifyConfig) -> Value
         "verify_diff" => {
             let target = args
                 .get("path")
+                .or_else(|| args.get("cwd"))
                 .and_then(Value::as_str)
                 .map(PathBuf::from)
                 .unwrap_or_else(|| cfg.cwd.clone());

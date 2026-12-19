@@ -121,7 +121,9 @@ impl Default for VerifyConfig {
             complete_snapshot: fc.complete_snapshot,
             cross_check: fc.cross_check,
             hook_mode: false,
-            z3_bin: std::env::var_os("PROOFVOUCH_Z3_BIN").map(PathBuf::from),
+            z3_bin: std::env::var_os("PROOFVOUCH_Z3_BIN")
+                .or_else(|| std::env::var_os("PROOFVOUCH_Z3_PATH"))
+                .map(PathBuf::from),
             cvc5_bin: std::env::var_os("PROOFVOUCH_CVC5_BIN").map(PathBuf::from),
             cache_dir: std::env::var_os("PROOFVOUCH_CACHE_DIR").map(PathBuf::from),
             emit_smt2_dir: None,

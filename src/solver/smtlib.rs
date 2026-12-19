@@ -441,13 +441,15 @@ impl SmtObligation {
         lines.join("\n")
     }
 
-    pub fn render_standalone_smt2(&self) -> (String, String) {
+    pub fn render_standalone_smt2(&self, include_get_value: bool) -> (String, String) {
         let mut out = String::new();
         out.push_str("(set-logic ALL)\n");
-        out.push_str("(set-option :produce-models true)\n");
+        if include_get_value {
+            out.push_str("(set-option :produce-models true)\n");
+        }
         out.push_str(&self.render_script(false));
         out.push_str("\n(check-sat)\n");
-        if !self.tracked_vars.is_empty() {
+        if include_get_value && !self.tracked_vars.is_empty() {
             let vars = self
                 .tracked_vars
                 .iter()

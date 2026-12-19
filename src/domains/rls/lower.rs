@@ -186,6 +186,8 @@ impl StringArena {
             "authenticated",
             "service_role",
             "public",
+            "true",
+            "false",
             UUID_WITNESS_1,
             UUID_WITNESS_2,
         ] {
@@ -1478,9 +1480,23 @@ impl<'a> RlsLoweringCtx<'a> {
                 if !self.param_bindings.contains_key(&name)
                     && !matches!(
                         name.as_str(),
-                        "current_user" | "current_role" | "session_user" | "current_timestamp"
+                        "current_user"
+                            | "current_role"
+                            | "session_user"
+                            | "current_timestamp"
+                            | "current_date"
+                            | "current_time"
+                            | "localtime"
+                            | "localtimestamp"
                     )
                 {
+                    for sc in scopes.iter().rev() {
+                        if let Some(tbl) = self.schema.tables.get(&sc.table_qname) {
+                            if tbl.columns.contains_key(&name) {
+                                return Ok(self.ensure_row_column(sc, &name, Some(hk)));
+                            }
+                        }
+                    }
                     if let Some(sc) = scopes.last() {
                         return Ok(self.ensure_row_column(sc, &name, Some(hk)));
                     }
@@ -1593,7 +1609,16 @@ impl<'a> RlsLoweringCtx<'a> {
             }
             (
                 _,
-                "now" | "clock_timestamp" | "statement_timestamp" | "transaction_timestamp" | "age",
+                "now"
+                | "current_timestamp"
+                | "current_date"
+                | "current_time"
+                | "localtime"
+                | "localtimestamp"
+                | "clock_timestamp"
+                | "statement_timestamp"
+                | "transaction_timestamp"
+                | "age",
             ) => {
                 return self.lower_temporal_now();
             }
@@ -1744,21 +1769,27 @@ impl<'a> RlsLoweringCtx<'a> {
             });
         }
 
-        // Instantiate 2 symbolic candidate rows in `inner_qname` so existential and
-        // negated/diff obligations are sound and produce concrete inner-table witnesses.
-        let base_id = self.skolem_counter;
+        // Instantiate 2 shared symbolic candidate rows for `(inner_qname, self_join_depth)`
+        // so existential, negated, and `--diff` obligations share a sound database relation.
+        let depth = outer_scopes
+            .iter()
+            .filter(|s| s.table_qname == inner_qname && s.row_prefix.starts_with("db_sub_"))
+            .count();
         self.skolem_counter += 1;
 
         let mut row_disj = Vec::with_capacity(2);
         for slot in 0..2 {
-            let row_prefix = format!("sub_{base_id}_r{slot}__{}", inner_qname.replace('.', "_"));
+            let row_prefix = format!("db_sub_d{depth}__{}_r{slot}", inner_qname.replace('.', "_"));
             let present_var = format!("{row_prefix}__present");
+            let newly_declared = !self.ob.consts.contains_key(&present_var);
             self.ob.declare_const(&present_var, SmtSort::Bool);
-            self.ob.minimize(SmtExpr::ite(
-                SmtExpr::var(&present_var),
-                SmtExpr::IntLit(1),
-                SmtExpr::IntLit(0),
-            ));
+            if newly_declared {
+                self.ob.minimize(SmtExpr::ite(
+                    SmtExpr::var(&present_var),
+                    SmtExpr::IntLit(1),
+                    SmtExpr::IntLit(0),
+                ));
+            }
 
             let binding = RowBinding {
                 table_qname: inner_qname.clone(),
@@ -1853,19 +1884,25 @@ impl<'a> RlsLoweringCtx<'a> {
             });
         }
 
-        let base_id = self.skolem_counter;
+        let depth = outer_scopes
+            .iter()
+            .filter(|s| s.table_qname == inner_qname && s.row_prefix.starts_with("db_sub_"))
+            .count();
         self.skolem_counter += 1;
 
         let mut acc: KleeneVal = KleeneVal::sql_false();
         for slot in 0..2 {
-            let row_prefix = format!("insub_{base_id}_r{slot}__{}", inner_qname.replace('.', "_"));
+            let row_prefix = format!("db_sub_d{depth}__{}_r{slot}", inner_qname.replace('.', "_"));
             let present_var = format!("{row_prefix}__present");
+            let newly_declared = !self.ob.consts.contains_key(&present_var);
             self.ob.declare_const(&present_var, SmtSort::Bool);
-            self.ob.minimize(SmtExpr::ite(
-                SmtExpr::var(&present_var),
-                SmtExpr::IntLit(1),
-                SmtExpr::IntLit(0),
-            ));
+            if newly_declared {
+                self.ob.minimize(SmtExpr::ite(
+                    SmtExpr::var(&present_var),
+                    SmtExpr::IntLit(1),
+                    SmtExpr::IntLit(0),
+                ));
+            }
 
             let binding = RowBinding {
                 table_qname: inner_qname.clone(),
@@ -1969,13 +2006,17 @@ impl<'a> RlsLoweringCtx<'a> {
 
 fn validate_subquery_fragment(q: &Query) -> Result<(), RlsLowerError> {
     if let Some(with) = &q.with {
-        if with.recursive {
-            return Err(RlsLowerError {
-                code: "RLS_UNSUPPORTED_SUBQUERY_FEATURE",
-                message: "WITH RECURSIVE CTE inside RLS policy is outside decidable fragment"
-                    .to_string(),
-            });
-        }
+        let kind = if with.recursive {
+            "WITH RECURSIVE CTE"
+        } else {
+            "WITH CTE"
+        };
+        return Err(RlsLowerError {
+            code: "RLS_UNSUPPORTED_SUBQUERY_FEATURE",
+            message: format!(
+                "{kind} inside RLS policy subquery is outside decidable v0.1 fragment"
+            ),
+        });
     }
     if q.limit_clause.is_some() {
         return Err(RlsLowerError {

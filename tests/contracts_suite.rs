@@ -75,4 +75,38 @@ def clamp(x: int, lo: int, hi: int) -> int:
         &cfg,
     );
     assert_eq!(eq_env.status, ProofStatus::Proved, "{:?}", eq_env.findings);
+
+    // 3. Short-circuit boolean guard before division (`d !== 0 && Math.trunc(x / d) > 0`) + `=>` contract arrow
+    let ts_short_circuit = r#"
+/**
+ * @requires -1000 <= x <= 1000
+ * @requires -100 <= d <= 100
+ * @ensures d == 0 => result == false
+ */
+export function isPositiveQuotient(x: number, d: number): boolean {
+  return d !== 0 && Math.trunc(x / d) > 0;
+}
+"#;
+    let sc_env = verify_contracts_str(
+        "short.ts",
+        ts_short_circuit,
+        ContractLang::TypeScript,
+        false,
+        &pool,
+        &cfg,
+    );
+    assert_eq!(sc_env.status, ProofStatus::Proved, "{:?}", sc_env.findings);
+
+    // 4. Loop `@invariant` without top-level `@requires` still fails closed as CODE_LOOP_INVARIANT_V02
+    let loop_only = "export function count(n: number): number {\n  let i = 0;\n  // @invariant i >= 0\n  while (i < n) { i += 1; }\n  return i;\n}\n";
+    let loop_env = verify_contracts_str(
+        "loop.ts",
+        loop_only,
+        ContractLang::TypeScript,
+        false,
+        &pool,
+        &cfg,
+    );
+    assert_eq!(loop_env.status, ProofStatus::OutOfFragment);
+    assert_eq!(loop_env.findings[0].id, "CODE_LOOP_INVARIANT_V02");
 }

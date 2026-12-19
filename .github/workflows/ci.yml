@@ -68,11 +68,15 @@ jobs:
         with:
           components: clippy
       - name: Bootstrap SHA-256 verified Z3 5.5.0 wheel & run doctor
+        shell: bash
+        env:
+          PROOFVOUCH_DISABLE_PATH_Z3: "1"
         run: |
           cargo build --release
           ./target/release/proofvouch solver install
           ./target/release/proofvouch doctor
       - name: Run clippy and core library/fault-injection tests
+        shell: bash
         run: |
           cargo clippy --all-targets -- -D warnings
           cargo test --lib

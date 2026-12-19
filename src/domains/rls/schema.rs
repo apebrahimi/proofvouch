@@ -1,9 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use sqlparser::ast::{
-    AlterColumnOperation, AlterPolicyOperation, AlterTableOperation, ColumnOption,
+    AlterColumnOperation, AlterPolicyOperation, AlterTableOperation, BinaryOperator, ColumnOption,
     CreatePolicyCommand, CreatePolicyType, CreateTableOptions, Expr, ObjectName, Owner, SelectItem,
-    SetExpr, SqlOption, Statement, TableFactor,
+    SetExpr, SqlOption, Statement, TableConstraint, TableFactor, Value,
 };
 use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::parser::Parser;
@@ -127,6 +127,7 @@ pub struct TableMeta {
     pub columns: BTreeMap<String, ColumnMeta>,
     pub rls_enabled: bool,
     pub rls_forced: bool,
+    pub explicitly_defined: bool,
     pub revoked_anon: bool,
     pub revoked_public: bool,
     pub policies: BTreeMap<String, PolicyDef>,
@@ -350,15 +351,26 @@ impl RlsSchemaState {
                 if !is_system_schema(&schema) {
                     self.had_any_rls_relevant_ddl = true;
                 }
+                let mut table_pk_cols = BTreeSet::new();
+                for c in &ct.constraints {
+                    if let TableConstraint::PrimaryKey(pk) = c {
+                        for ic in &pk.columns {
+                            if let Expr::Identifier(id) = &ic.column.expr {
+                                table_pk_cols.insert(id.value.to_ascii_lowercase());
+                            }
+                        }
+                    }
+                }
                 let mut cols = BTreeMap::new();
                 for col in &ct.columns {
                     let cname = col.name.value.to_ascii_lowercase();
-                    let not_null = col.options.iter().any(|opt| {
-                        matches!(
-                            opt.option,
-                            ColumnOption::NotNull | ColumnOption::PrimaryKey(_)
-                        )
-                    });
+                    let not_null = table_pk_cols.contains(&cname)
+                        || col.options.iter().any(|opt| {
+                            matches!(
+                                opt.option,
+                                ColumnOption::NotNull | ColumnOption::PrimaryKey(_)
+                            )
+                        });
                     let kind = ColScalarKind::from_pg_type(&col.data_type.to_string());
                     cols.insert(
                         cname.clone(),
@@ -379,11 +391,16 @@ impl RlsSchemaState {
                         columns: BTreeMap::new(),
                         rls_enabled: false,
                         rls_forced: false,
+                        explicitly_defined: true,
                         revoked_anon: false,
                         revoked_public: false,
                         policies: BTreeMap::new(),
                         span: span.clone(),
                     });
+                if !entry.explicitly_defined {
+                    entry.rls_enabled = false;
+                    entry.explicitly_defined = true;
+                }
                 entry.columns = cols;
             }
             Statement::AlterTable(at) => {
@@ -401,6 +418,7 @@ impl RlsSchemaState {
                         columns: BTreeMap::new(),
                         rls_enabled: false,
                         rls_forced: false,
+                        explicitly_defined: false,
                         revoked_anon: false,
                         revoked_public: false,
                         policies: BTreeMap::new(),
@@ -413,12 +431,30 @@ impl RlsSchemaState {
                         }
                         AlterTableOperation::DisableRowLevelSecurity => {
                             entry.rls_enabled = false;
+                            entry.explicitly_defined = true;
                         }
                         AlterTableOperation::ForceRowLevelSecurity => {
                             entry.rls_forced = true;
                         }
                         AlterTableOperation::NoForceRowLevelSecurity => {
                             entry.rls_forced = false;
+                        }
+                        AlterTableOperation::AddConstraint {
+                            constraint: TableConstraint::PrimaryKey(pk),
+                            ..
+                        } => {
+                            for ic in &pk.columns {
+                                if let Expr::Identifier(id) = &ic.column.expr {
+                                    let cname = id.value.to_ascii_lowercase();
+                                    let col =
+                                        entry.columns.entry(cname.clone()).or_insert(ColumnMeta {
+                                            name: cname,
+                                            kind: ColScalarKind::Uuid,
+                                            not_null: true,
+                                        });
+                                    col.not_null = true;
+                                }
+                            }
                         }
                         AlterTableOperation::AddColumn { column_def, .. } => {
                             let cname = column_def.name.value.to_ascii_lowercase();
@@ -472,13 +508,23 @@ impl RlsSchemaState {
                         schema,
                         table: tbl,
                         columns: BTreeMap::new(),
-                        rls_enabled: false,
+                        rls_enabled: true,
                         rls_forced: false,
+                        explicitly_defined: false,
                         revoked_anon: false,
                         revoked_public: false,
                         policies: BTreeMap::new(),
                         span: span.clone(),
                     });
+                if !entry.explicitly_defined {
+                    entry.rls_enabled = true;
+                    if let Some(u) = &cp.using {
+                        infer_policy_columns_into_table(u, &entry.table, &mut entry.columns);
+                    }
+                    if let Some(wc) = &cp.with_check {
+                        infer_policy_columns_into_table(wc, &entry.table, &mut entry.columns);
+                    }
+                }
                 let permissive = !matches!(cp.policy_type, Some(CreatePolicyType::Restrictive));
                 let command = match cp.command {
                     None | Some(CreatePolicyCommand::All) => None,
@@ -768,6 +814,204 @@ fn collect_table_factor(tf: &TableFactor, out: &mut Vec<String>) {
             }
         }
         TableFactor::Derived { subquery, .. } => collect_query_tables(subquery, out),
+        _ => {}
+    }
+}
+
+/// Infers referenced column metadata for standalone policy-only migration files
+/// where `CREATE TABLE` appeared in an earlier migration file.
+fn infer_policy_columns_into_table(
+    expr: &Expr,
+    table_short: &str,
+    cols: &mut BTreeMap<String, ColumnMeta>,
+) {
+    let register =
+        |col_raw: &str, hint: Option<ColScalarKind>, map: &mut BTreeMap<String, ColumnMeta>| {
+            let cname = col_raw.to_ascii_lowercase();
+            if matches!(
+                cname.as_str(),
+                "current_user"
+                    | "current_role"
+                    | "session_user"
+                    | "current_timestamp"
+                    | "current_date"
+                    | "current_time"
+                    | "localtime"
+                    | "localtimestamp"
+                    | "true"
+                    | "false"
+                    | "null"
+            ) {
+                return;
+            }
+            let default_kind = if matches!(
+                cname.as_str(),
+                "is_public" | "public" | "published" | "is_published"
+            ) {
+                ColScalarKind::Bool
+            } else {
+                hint.unwrap_or(ColScalarKind::Uuid)
+            };
+            map.entry(cname.clone()).or_insert(ColumnMeta {
+                name: cname,
+                kind: default_kind,
+                not_null: true,
+            });
+        };
+
+    match expr {
+        Expr::Identifier(id) => register(&id.value, None, cols),
+        Expr::CompoundIdentifier(parts) if parts.len() >= 2 => {
+            let qual = parts[parts.len() - 2].value.to_ascii_lowercase();
+            let col = &parts.last().unwrap().value;
+            if qual == table_short {
+                register(col, None, cols);
+            }
+        }
+        Expr::BinaryOp { left, op, right } => {
+            let hint_for_other = |side: &Expr| -> Option<ColScalarKind> {
+                match side {
+                    Expr::Value(v) => match &v.value {
+                        Value::Boolean(_) => Some(ColScalarKind::Bool),
+                        Value::Number(_, _) => Some(ColScalarKind::Int),
+                        Value::SingleQuotedString(_) | Value::DollarQuotedString(_) => {
+                            Some(ColScalarKind::Text)
+                        }
+                        _ => None,
+                    },
+                    _ => None,
+                }
+            };
+            let arith_or_ord = matches!(
+                op,
+                BinaryOperator::Lt
+                    | BinaryOperator::LtEq
+                    | BinaryOperator::Gt
+                    | BinaryOperator::GtEq
+                    | BinaryOperator::Plus
+                    | BinaryOperator::Minus
+                    | BinaryOperator::Multiply
+            );
+            let lh = if arith_or_ord {
+                Some(ColScalarKind::Int)
+            } else {
+                hint_for_other(right)
+            };
+            let rh = if arith_or_ord {
+                Some(ColScalarKind::Int)
+            } else {
+                hint_for_other(left)
+            };
+            if let Expr::Identifier(id) = left.as_ref() {
+                register(&id.value, lh, cols);
+            } else {
+                infer_policy_columns_into_table(left, table_short, cols);
+            }
+            if let Expr::Identifier(id) = right.as_ref() {
+                register(&id.value, rh, cols);
+            } else {
+                infer_policy_columns_into_table(right, table_short, cols);
+            }
+        }
+        Expr::Nested(e)
+        | Expr::UnaryOp { expr: e, .. }
+        | Expr::IsNull(e)
+        | Expr::IsNotNull(e)
+        | Expr::IsTrue(e)
+        | Expr::IsNotTrue(e)
+        | Expr::IsFalse(e)
+        | Expr::IsNotFalse(e)
+        | Expr::Cast { expr: e, .. } => {
+            // Note: if `COALESCE(col, ...)` or `col IS NULL` appears on an implicit stub, mark column nullable!
+            if matches!(expr, Expr::IsNull(_) | Expr::IsNotNull(_)) {
+                if let Expr::Identifier(id) = e.as_ref() {
+                    let cname = id.value.to_ascii_lowercase();
+                    register(&cname, None, cols);
+                    if let Some(cm) = cols.get_mut(&cname) {
+                        cm.not_null = false;
+                    }
+                    return;
+                }
+            }
+            infer_policy_columns_into_table(e, table_short, cols);
+        }
+        Expr::IsDistinctFrom(a, b) | Expr::IsNotDistinctFrom(a, b) => {
+            infer_policy_columns_into_table(a, table_short, cols);
+            infer_policy_columns_into_table(b, table_short, cols);
+            for side in [a.as_ref(), b.as_ref()] {
+                if let Expr::Identifier(id) = side {
+                    if let Some(cm) = cols.get_mut(&id.value.to_ascii_lowercase()) {
+                        cm.not_null = false;
+                    }
+                }
+            }
+        }
+        Expr::Function(f) => {
+            let fname = f.name.to_string().to_ascii_lowercase();
+            if let sqlparser::ast::FunctionArguments::List(al) = &f.args {
+                for (idx, a) in al.args.iter().enumerate() {
+                    if let sqlparser::ast::FunctionArg::Unnamed(
+                        sqlparser::ast::FunctionArgExpr::Expr(ae),
+                    ) = a
+                    {
+                        infer_policy_columns_into_table(ae, table_short, cols);
+                        if fname == "coalesce" && idx == 0 {
+                            if let Expr::Identifier(id) = ae {
+                                if let Some(cm) = cols.get_mut(&id.value.to_ascii_lowercase()) {
+                                    cm.not_null = false;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Expr::Exists { subquery, .. } | Expr::Subquery(subquery) => {
+            // Only extract outer-table qualified references `table_short.col` inside subqueries
+            if let SetExpr::Select(sel) = subquery.body.as_ref() {
+                if let Some(w) = &sel.selection {
+                    infer_qualified_only(w, table_short, cols);
+                }
+            }
+        }
+        Expr::In {
+            expr: e, target, ..
+        } => {
+            infer_policy_columns_into_table(e, table_short, cols);
+            if let sqlparser::ast::InTarget::List(list) = target {
+                for item in list {
+                    infer_policy_columns_into_table(item, table_short, cols);
+                }
+            }
+        }
+        Expr::AnyOp { left, right, .. } => {
+            infer_policy_columns_into_table(left, table_short, cols);
+            infer_policy_columns_into_table(right, table_short, cols);
+        }
+        _ => {}
+    }
+}
+
+fn infer_qualified_only(expr: &Expr, table_short: &str, cols: &mut BTreeMap<String, ColumnMeta>) {
+    match expr {
+        Expr::CompoundIdentifier(parts) if parts.len() >= 2 => {
+            let qual = parts[parts.len() - 2].value.to_ascii_lowercase();
+            let cname = parts.last().unwrap().value.to_ascii_lowercase();
+            if qual == table_short {
+                cols.entry(cname.clone()).or_insert(ColumnMeta {
+                    name: cname,
+                    kind: ColScalarKind::Uuid,
+                    not_null: true,
+                });
+            }
+        }
+        Expr::BinaryOp { left, right, .. } => {
+            infer_qualified_only(left, table_short, cols);
+            infer_qualified_only(right, table_short, cols);
+        }
+        Expr::Nested(e) | Expr::UnaryOp { expr: e, .. } => {
+            infer_qualified_only(e, table_short, cols)
+        }
         _ => {}
     }
 }

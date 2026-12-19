@@ -29,15 +29,34 @@ enum PrincipalGrantCategory {
     External,
 }
 
+fn extract_account_root_delegation(entry: &str) -> Option<String> {
+    let norm = normalize_principal_pattern(entry);
+    let parts: Vec<&str> = norm.splitn(6, ':').collect();
+    if parts.len() == 6
+        && parts[0] == "arn"
+        && parts[2] == "iam"
+        && parts[4].len() == 12
+        && parts[4].chars().all(|c| c.is_ascii_digit())
+        && parts[5] == "root"
+    {
+        Some(parts[4].to_string())
+    } else {
+        None
+    }
+}
+
 fn classify_principal_entry(entry: &str, resource_account: &str) -> PrincipalGrantCategory {
     if entry == "*" {
         return PrincipalGrantCategory::RoleOrWildcard;
     }
-    let norm = normalize_principal_pattern(entry);
-    let root_arn = format!("arn:aws:iam::{resource_account}:root");
-    if norm == root_arn {
-        return PrincipalGrantCategory::AccountRootDelegation;
+    if let Some(acct) = extract_account_root_delegation(entry) {
+        if acct == resource_account {
+            return PrincipalGrantCategory::AccountRootDelegation;
+        } else {
+            return PrincipalGrantCategory::External;
+        }
     }
+    let norm = normalize_principal_pattern(entry);
     let iam_user_pfx = format!("arn:aws:iam::{resource_account}:user/");
     let sts_sess_pfx = format!("arn:aws:sts::{resource_account}:assumed-role/");
     if norm.starts_with(&iam_user_pfx) || norm.starts_with(&sts_sess_pfx) {
@@ -55,7 +74,16 @@ pub fn lower_6_layer_allow(
     bundle: &IamEvalBundle,
     ctx: &mut IamRequestCtx<'_>,
 ) -> Result<SmtExpr, IamFragmentError> {
+    lower_6_layer_allow_ext(bundle, ctx, true)
+}
+
+fn lower_6_layer_allow_ext(
+    bundle: &IamEvalBundle,
+    ctx: &mut IamRequestCtx<'_>,
+    standalone_root_delegates: bool,
+) -> Result<SmtExpr, IamFragmentError> {
     let mut explicit_denies = Vec::new();
+    let has_id_policies = !bundle.identity_policies.is_empty();
 
     // Helper closure for evaluating a policy doc's Allow and Deny expressions
     let eval_identity_style_docs = |docs: &[IamPolicyDoc],
@@ -122,12 +150,12 @@ pub fn lower_6_layer_allow(
         SmtExpr::BoolLit(true)
     };
 
-    // Identity Allow (only applies to non-anonymous principals in `bundle.principal_account`)
-    let id_raw_allow = if bundle.identity_policies.is_empty() {
+    // Identity Allow (applies to IAM Users & Roles in `bundle.principal_account`)
+    let id_raw_allow = if !has_id_policies {
         SmtExpr::BoolLit(false)
     } else {
         let caller_in_prin_acct =
-            principal_belongs_to_account_expr(&bundle.principal_account, ctx.arenas);
+            principal_belongs_to_account_expr(&bundle.principal_account, false, ctx.arenas);
         let raw = eval_identity_style_docs(&bundle.identity_policies, ctx, &mut explicit_denies)?;
         SmtExpr::and(vec![caller_in_prin_acct, raw])
     };
@@ -156,6 +184,21 @@ pub fn lower_6_layer_allow(
                 }
                 Some(PrincipalClause::List(entries)) => {
                     for entry in entries {
+                        if let Some(delegated_acct) = extract_account_root_delegation(entry) {
+                            let acct_match = principal_belongs_to_account_expr(
+                                &delegated_acct,
+                                !has_id_policies,
+                                ctx.arenas,
+                            );
+                            let full_match = SmtExpr::and(vec![acct_match, base_no_prin.clone()]);
+                            if delegated_acct == bundle.resource_account {
+                                res_root_delegated_allows.push(full_match);
+                            } else {
+                                res_external_or_anon_allows.push(full_match);
+                            }
+                            continue;
+                        }
+
                         let norm = normalize_principal_pattern(entry);
                         let p_match = match ctx.arenas.principal_idx(&PatternSpec::Glob {
                             pattern: norm,
@@ -176,7 +219,6 @@ pub fn lower_6_layer_allow(
                                 res_role_or_star_allows.push(full_match);
                             }
                             PrincipalGrantCategory::AccountRootDelegation => {
-                                // Root ARN matches literal `:root` directly; IAM users/roles in account still require `eff_id`!
                                 res_root_delegated_allows.push(full_match);
                             }
                             PrincipalGrantCategory::External => {
@@ -205,24 +247,35 @@ pub fn lower_6_layer_allow(
     };
     let is_external_caller = SmtExpr::not(principal_belongs_to_account_expr(
         &bundle.resource_account,
+        true,
         ctx.arenas,
     ));
 
     let allow_core = if bundle.resource_policy.is_none() {
-        // Pure identity evaluation (same-account implicit or resource-policy-neutral check)
-        eff_id
-    } else if bundle.identity_policies.is_empty() {
+        if is_same_account {
+            // Pure same-account identity evaluation: caller must belong to `principal_account` and satisfy `eff_id`
+            let same_acct_prin =
+                principal_belongs_to_account_expr(&bundle.principal_account, false, ctx.arenas);
+            SmtExpr::and(vec![same_acct_prin, eff_id])
+        } else {
+            // Cross-account access without a resource-based policy on the target resource is always denied in AWS IAM
+            SmtExpr::BoolLit(false)
+        }
+    } else if !has_id_policies {
         // Standalone resource policy evaluation: check what the resource policy itself grants
         // (respecting PB/Session gates on RoleOrStar in same-account, and direct/anon grants)
-        let same_acct_branch = SmtExpr::or(vec![
+        let mut same_branches = vec![
             SmtExpr::or(res_direct_allows),
             SmtExpr::and(vec![
                 SmtExpr::or(res_role_or_star_allows),
                 pb_gate,
                 sess_gate,
             ]),
-            SmtExpr::or(res_root_delegated_allows),
-        ]);
+        ];
+        if standalone_root_delegates {
+            same_branches.push(SmtExpr::or(res_root_delegated_allows));
+        }
+        let same_acct_branch = SmtExpr::or(same_branches);
         let ext_branch = SmtExpr::and(vec![
             SmtExpr::or(vec![is_anon_caller, is_external_caller]),
             SmtExpr::or(res_external_or_anon_allows),
@@ -230,9 +283,9 @@ pub fn lower_6_layer_allow(
         SmtExpr::or(vec![same_acct_branch, ext_branch])
     } else if is_same_account {
         // Full 6-layer Same-Account evaluation:
-        // Eff_Id OR Allow_ResDirect OR (Allow_ResRoleOrStar && PB && Sess) OR (literal :root && Allow_ResRoot) OR (anon && Allow_ResAnon)
+        // Account-root delegation (`Principal: {"AWS": "<acct>"}`) delegates to `eff_id` and NEVER bypasses `eff_id` or `pb_gate`!
         let same_acct_prin =
-            principal_belongs_to_account_expr(&bundle.resource_account, ctx.arenas);
+            principal_belongs_to_account_expr(&bundle.resource_account, false, ctx.arenas);
         let iam_same_acct = SmtExpr::and(vec![
             same_acct_prin,
             SmtExpr::or(vec![
@@ -243,7 +296,6 @@ pub fn lower_6_layer_allow(
                     pb_gate,
                     sess_gate,
                 ]),
-                SmtExpr::or(res_root_delegated_allows),
             ]),
         ]);
         let anon_grant = SmtExpr::and(vec![
@@ -253,13 +305,15 @@ pub fn lower_6_layer_allow(
         SmtExpr::or(vec![iam_same_acct, anon_grant])
     } else {
         // Full 6-layer Cross-Account evaluation:
-        // Authenticated cross-account caller requires BOTH `eff_id` AND resource-policy grant!
+        // Authenticated cross-account caller in `principal_account` requires BOTH `eff_id` AND resource-policy grant!
         // Anonymous caller requires `Allow_Res` matching `"*"`!
-        let res_any_cross = SmtExpr::or(vec![
-            SmtExpr::or(res_role_or_star_allows),
+        let cross_acct_prin =
+            principal_belongs_to_account_expr(&bundle.principal_account, false, ctx.arenas);
+        let cross_iam = SmtExpr::and(vec![
+            cross_acct_prin,
+            eff_id,
             SmtExpr::or(res_external_or_anon_allows.clone()),
         ]);
-        let cross_iam = SmtExpr::and(vec![eff_id, res_any_cross]);
         let anon_grant = SmtExpr::and(vec![
             is_anon_caller,
             SmtExpr::or(res_external_or_anon_allows),
@@ -270,13 +324,20 @@ pub fn lower_6_layer_allow(
     Ok(SmtExpr::and(vec![no_explicit_deny, guardrails, allow_core]))
 }
 
-fn principal_belongs_to_account_expr(account_id: &str, arenas: &IamDfaArenas) -> SmtExpr {
+fn principal_belongs_to_account_expr(
+    account_id: &str,
+    include_literal_root: bool,
+    arenas: &IamDfaArenas,
+) -> SmtExpr {
     let iam_prefix = format!("::{account_id}:");
+    let root_exact = format!("arn:aws:iam::{account_id}:root");
     let matching: Vec<SmtExpr> = arenas
         .principal_part
         .classes
         .iter()
-        .filter(|c| c.witness.contains(&iam_prefix))
+        .filter(|c| {
+            c.witness.contains(&iam_prefix) && (include_literal_root || c.witness != root_exact)
+        })
         .map(|c| {
             SmtExpr::eq(
                 SmtExpr::var("req__principal__cls"),
@@ -442,18 +503,19 @@ pub fn verify_iam_bundle(
         .map(|s| s.span.clone())
         .unwrap_or_else(|| SourceSpan::new(file_label, 1, 1));
 
-    // Proof 1: Wildcard Admin (`IAM_WILDCARD_ADMIN`) - can effective policy execute `iam:CreateAccessKey` on `arn:aws:iam::111122223333:user/admin` without conditions?
+    // Proof 1: Wildcard Admin (`IAM_WILDCARD_ADMIN`) - can effective policy execute `iam:CreateAccessKey` on `arn:aws:iam::<acct>:user/admin` without conditions?
     if !cfg.is_rule_ignored("IAM_WILDCARD_ADMIN") {
         let mut ob = SmtObligation::new("iam_wildcard_admin");
         let mut ctx = IamRequestCtx::new(&arenas, &mut ob);
-        if let Ok(eff) = lower_6_layer_allow(bundle, &mut ctx) {
+        if let Ok(eff) = lower_6_layer_allow_ext(bundle, &mut ctx, false) {
+            let admin_user_arn = format!("arn:aws:iam::{}:user/admin", bundle.principal_account);
             if let (Some(a_idx), Some(r_idx)) = (
                 arenas.action_idx(&PatternSpec::Exact {
                     value: "iam:CreateAccessKey".to_string(),
                     case_insensitive: true,
                 }),
                 arenas.resource_idx(&PatternSpec::Exact {
-                    value: "arn:aws:iam::111122223333:user/admin".to_string(),
+                    value: admin_user_arn,
                     case_insensitive: false,
                 }),
             ) {
@@ -500,7 +562,7 @@ pub fn verify_iam_bundle(
                 case_insensitive: false,
             });
             let ext_idx = arenas.principal_idx(&PatternSpec::Exact {
-                value: "arn:aws:iam::999988887777:user/external".to_string(),
+                value: arenas.untrusted_external_principal.clone(),
                 case_insensitive: false,
             });
             let untrusted_prin = SmtExpr::or(
@@ -541,27 +603,46 @@ pub fn verify_iam_bundle(
         }
     }
 
-    // Proof 3: Unconditioned `iam:PassRole` on `*` (`IAM_UNCONDITIONED_PASSROLE_ASSUMEROLE`)
+    // Proof 3: Unconditioned `iam:PassRole` / `sts:AssumeRole` on AdminRole (`IAM_UNCONDITIONED_PASSROLE_ASSUMEROLE`)
     if !cfg.is_rule_ignored("IAM_UNCONDITIONED_PASSROLE_ASSUMEROLE") {
         let mut ob = SmtObligation::new("iam_unconditioned_passrole");
         let mut ctx = IamRequestCtx::new(&arenas, &mut ob);
-        if let Ok(eff) = lower_6_layer_allow(bundle, &mut ctx) {
-            if let (Some(a_idx), Some(r_idx)) = (
+        if let Ok(eff) = lower_6_layer_allow_ext(bundle, &mut ctx, false) {
+            let admin_role_arn =
+                format!("arn:aws:iam::{}:role/AdminRole", bundle.principal_account);
+            let pass_idx = arenas.action_idx(&PatternSpec::Exact {
+                value: "iam:PassRole".to_string(),
+                case_insensitive: true,
+            });
+            let assume_idx = if !bundle.identity_policies.is_empty() {
                 arenas.action_idx(&PatternSpec::Exact {
-                    value: "iam:PassRole".to_string(),
+                    value: "sts:AssumeRole".to_string(),
                     case_insensitive: true,
-                }),
+                })
+            } else {
+                None
+            };
+            let act_disj: Vec<SmtExpr> = [pass_idx, assume_idx]
+                .into_iter()
+                .flatten()
+                .map(|idx| arenas.action_part.match_expr_single("req__action", idx))
+                .collect();
+            if let (false, Some(r_idx)) = (
+                act_disj.is_empty(),
                 arenas.resource_idx(&PatternSpec::Exact {
-                    value: "arn:aws:iam::111122223333:role/AdminRole".to_string(),
+                    value: admin_role_arn,
                     case_insensitive: false,
                 }),
             ) {
-                let a_m = arenas.action_part.match_expr_single("req__action", a_idx);
+                let a_m = SmtExpr::or(act_disj);
                 let r_m = arenas
                     .resource_part
                     .match_expr_single("req__resource", r_idx);
                 for (kid, pretty) in ctx.key_pretty_names.clone() {
-                    if pretty.contains("passedtoservice") {
+                    if pretty.contains("passedtoservice")
+                        || pretty.contains("multifactorauthpresent")
+                        || pretty.contains("externalid")
+                    {
                         ctx.ob
                             .assert(SmtExpr::not(SmtExpr::var(format!("ctx__{kid}__present"))));
                     }
@@ -573,11 +654,11 @@ pub fn verify_iam_bundle(
                     &ctx,
                     "iam_unconditioned_passrole".to_string(),
                     file_label.to_string(),
-                    "no_wildcard_passrole",
+                    "no_wildcard_passrole_or_assumerole",
                     "IAM_UNCONDITIONED_PASSROLE_ASSUMEROLE",
                     Severity::High,
-                    "Policy permits `iam:PassRole` to arbitrary roles (including AdminRole) without `iam:PassedToService` restriction".to_string(),
-                    "Pin `Resource` to dedicated service role ARNs and add `StringEquals: {\"iam:PassedToService\": ...}`.".to_string(),
+                    "Policy permits `iam:PassRole` or `sts:AssumeRole` to arbitrary roles (including AdminRole) without `iam:PassedToService`, MFA, or ExternalId restriction".to_string(),
+                    "Pin `Resource` to dedicated role ARNs and add `StringEquals: {\"iam:PassedToService\": ...}` or MFA/ExternalId conditions.".to_string(),
                     first_span.clone(),
                     &mut findings,
                     &mut obligations,
@@ -696,11 +777,13 @@ pub fn verify_iam_diff(
     let ob_id = "iam_diff_privilege_widening".to_string();
     let mut ob = SmtObligation::new(&ob_id);
     let mut ctx = IamRequestCtx::new(&arenas, &mut ob);
-    let Ok(eff_old) = lower_6_layer_allow(old_bundle, &mut ctx) else {
-        return VerificationEnvelope::from_parts(findings, obligations);
+    let eff_old = match lower_6_layer_allow(old_bundle, &mut ctx) {
+        Ok(e) => e,
+        Err(err) => return record_iam_fragment_err(file_label, err, cfg),
     };
-    let Ok(eff_new) = lower_6_layer_allow(new_bundle, &mut ctx) else {
-        return VerificationEnvelope::from_parts(findings, obligations);
+    let eff_new = match lower_6_layer_allow(new_bundle, &mut ctx) {
+        Ok(e) => e,
+        Err(err) => return record_iam_fragment_err(file_label, err, cfg),
     };
 
     ctx.ob

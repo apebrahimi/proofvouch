@@ -172,12 +172,42 @@ pub struct Finding {
     pub remediation: String,
 }
 
+fn sanitize_json_value(val: Value) -> Value {
+    match val {
+        Value::String(s) => Value::String(sanitize_untrusted(&s, 256)),
+        Value::Array(arr) => Value::Array(arr.into_iter().map(sanitize_json_value).collect()),
+        Value::Object(map) => Value::Object(
+            map.into_iter()
+                .map(|(k, v)| (sanitize_untrusted(&k, 128), sanitize_json_value(v)))
+                .collect(),
+        ),
+        other => other,
+    }
+}
+
+fn sanitize_witness_map(map: BTreeMap<String, Value>) -> BTreeMap<String, Value> {
+    map.into_iter()
+        .map(|(k, v)| (sanitize_untrusted(&k, 128), sanitize_json_value(v)))
+        .collect()
+}
+
+impl ObligationReport {
+    pub fn sanitized(mut self) -> Self {
+        self.id = sanitize_untrusted(&self.id, 128);
+        self.target = sanitize_untrusted(&self.target, 256);
+        self.property = sanitize_untrusted(&self.property, 128);
+        self.witness = self.witness.map(sanitize_witness_map);
+        self
+    }
+}
+
 impl Finding {
     pub fn sanitized(mut self) -> Self {
         self.id = sanitize_untrusted(&self.id, 96);
         self.title = sanitize_untrusted(&self.title, 320);
         self.remediation = sanitize_untrusted(&self.remediation, 400);
         self.span.file = sanitize_untrusted(&self.span.file, 512);
+        self.witness = self.witness.map(sanitize_witness_map);
         self
     }
 }
@@ -237,6 +267,10 @@ impl VerificationEnvelope {
     pub fn from_parts(findings: Vec<Finding>, obligations: Vec<ObligationReport>) -> Self {
         let sanitized_findings: Vec<Finding> =
             findings.into_iter().map(Finding::sanitized).collect();
+        let obligations: Vec<ObligationReport> = obligations
+            .into_iter()
+            .map(ObligationReport::sanitized)
+            .collect();
         let total = obligations.len();
         let proved = obligations
             .iter()

@@ -172,6 +172,36 @@ export function signGap(x: number): number {
         .status()
         .unwrap()
         .success());
+
+    // Case 5: Refactor introducing IEEE-754 i53 addition overflow where baseline stayed within MAX_SAFE_INTEGER!
+    let old_i53 = "/** @requires 0 <= a <= 8_000_000_000_000_000\n * @requires 0 <= b <= 8_000_000_000_000_000 */\n\
+                   export function avgSafe(a: number, b: number): number { return Math.trunc(a / 2) + Math.trunc(b / 2) + Math.trunc(((a % 2) + (b % 2)) / 2); }";
+    let new_i53 = "/** @requires 0 <= a <= 8_000_000_000_000_000\n * @requires 0 <= b <= 8_000_000_000_000_000 */\n\
+                   export function avgSafe(a: number, b: number): number { return Math.trunc((a + b) / 2); }";
+    let env5 = verify_equiv_strs(
+        "avg.ts",
+        old_i53,
+        new_i53,
+        ContractLang::TypeScript,
+        false,
+        Some("avgSafe"),
+        &pool,
+        &cfg,
+    );
+    assert_eq!(env5.status, ProofStatus::Counterexample);
+    let w5 = env5.findings[0].witness.as_ref().unwrap();
+    let wa = w5.get("a").unwrap().to_string();
+    let wb = w5.get("b").unwrap().to_string();
+    let js_i53_eq_probe = format!(
+        "const a = Number({wa}), b = Number({wb}); \
+         if (!Number.isSafeInteger(a) || !Number.isSafeInteger(b)) process.exit(16); \
+         if (Number.isSafeInteger(a + b)) process.exit(17);"
+    );
+    assert!(Command::new("node")
+        .args(["-e", &js_i53_eq_probe])
+        .status()
+        .unwrap()
+        .success());
 }
 
 /// Oracle 1B: Executes every Z3-synthesized Python counterexample against live `python3`
@@ -248,6 +278,38 @@ def bucket_idx(val: int, mod_n: int) -> int:
     );
     assert!(Command::new("python3")
         .args(["-c", &py_probe2])
+        .status()
+        .unwrap()
+        .success());
+
+    // Case 3: Python default-argument divergence confirmed in live python3 when optional arg is omitted!
+    let old_def_py = "def calc_tax(amt: int, rate_bps: int = 500) -> int:\n    return (amt * rate_bps) // 10000\n";
+    let new_def_py = "def calc_tax(amt: int, rate_bps: int = 900) -> int:\n    return (amt * rate_bps) // 10000\n";
+    let env3 = verify_equiv_strs(
+        "tax.py",
+        old_def_py,
+        new_def_py,
+        ContractLang::Python,
+        false,
+        Some("calc_tax"),
+        &pool,
+        &cfg,
+    );
+    assert_eq!(env3.status, ProofStatus::Counterexample);
+    let w3 = env3.findings[0].witness.as_ref().unwrap();
+    let amt = w3.get("amt").unwrap().as_i64().unwrap();
+    let omitted = w3
+        .get("rate_bps_omitted")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    assert!(omitted, "Expected omitted default arg witness: {w3:?}");
+    let py_probe3 = format!(
+        "def f_old(amt, rate_bps=500): return (amt * rate_bps) // 10000\n\
+         def f_new(amt, rate_bps=900): return (amt * rate_bps) // 10000\n\
+         assert f_old({amt}) != f_new({amt})\n"
+    );
+    assert!(Command::new("python3")
+        .args(["-c", &py_probe3])
         .status()
         .unwrap()
         .success());
@@ -656,18 +718,584 @@ func main() {
     }
 }
 
-/// Oracle 3: Cross-checks AWS IAM 6-layer evaluation semantics across 20+ critical
-/// truth-table configurations (same-account Direct User vs Role+PB vs Account Root Delegation,
-/// cross-account intersection, SCP/RCP guardrails, IPv4/IPv6 CIDR disjointness, StringNotEquals
-/// missing key, ForAllValues empty set, and 6-segment ArnLike).
+/// Oracle 3: Cross-checks AWS IAM 6-layer evaluation semantics across 84+ policy-bundle
+/// truth-table configurations against an independent reference AWS IAM 6-layer specification
+/// evaluator (same-account Direct User vs Role+PB vs Account Root Delegation with Action:*,
+/// cross-account intersection & root delegation, SCP/RCP/VPCE guardrails, explicit Deny across
+/// all 6 layers, StringNotEquals missing-key, IfExists, ForAllValues/ForAnyValue empty set,
+/// IPv4/IPv6 CIDR disjointness, and 6-segment ArnLike).
 #[test]
 fn oracle_3_aws_iam_6_layer_truth_table_conformance() {
+    use proofvouch::domains::iam::conditions::{IamDfaArenas, IamRequestCtx};
+    use proofvouch::domains::iam::eval::lower_6_layer_allow;
+    use proofvouch::domains::iam::model::{parse_iam_json, ParsedIamInput};
+    use proofvouch::solver::dfa::PatternSpec;
+    use proofvouch::solver::smtlib::{SmtExpr, SmtObligation};
+    use proofvouch::solver::SolveVerdict;
+
     let cfg = VerifyConfig::default();
     let pool = SolverPool::new(&cfg, 1).unwrap();
 
-    // Vector A: Same-account Root Delegation (`Principal: {"AWS": "111122223333"}`) does NOT
-    // grant IAM users/roles admin without an Identity Policy Allow!
-    let root_delegated_only = r#"{
+    // Helper that queries `lower_6_layer_allow` on a concrete `(principal, action, resource, ctx)`
+    // request tuple and returns `true` iff Z3 evaluates the 6-layer formula as `SAT` (Allowed).
+    let eval_z3_request = |bundle_json: &str,
+                           principal: &str,
+                           action: &str,
+                           resource: &str,
+                           present_str_kv: &[(&str, &str)],
+                           present_set_kv: &[(&str, &[&str])],
+                           present_ip_kv: &[(&str, &str)],
+                           present_arn_kv: &[(&str, &str)],
+                           missing_keys: &[&str]|
+     -> bool {
+        let Ok(ParsedIamInput::Bundle(bundle)) = parse_iam_json("vec.json", bundle_json) else {
+            panic!("invalid bundle json: {bundle_json}");
+        };
+        // Inject harmless probe statement in a scratch doc? No, build arenas with probe literals seeded via a dummy bundle!
+        let probe_conds = {
+            let mut m = serde_json::Map::new();
+            let mut se = serde_json::Map::new();
+            for (k, v) in present_str_kv {
+                se.insert((*k).to_string(), serde_json::json!(v));
+            }
+            for (k, vs) in present_set_kv {
+                se.insert((*k).to_string(), serde_json::json!(vs));
+            }
+            if !se.is_empty() {
+                m.insert("StringEquals".to_string(), serde_json::Value::Object(se));
+            }
+            let mut ipm = serde_json::Map::new();
+            for (k, v) in present_ip_kv {
+                ipm.insert((*k).to_string(), serde_json::json!(v));
+            }
+            if !ipm.is_empty() {
+                m.insert("IpAddress".to_string(), serde_json::Value::Object(ipm));
+            }
+            let mut arnm = serde_json::Map::new();
+            for (k, v) in present_arn_kv {
+                arnm.insert((*k).to_string(), serde_json::json!(v));
+            }
+            if !arnm.is_empty() {
+                m.insert("ArnEquals".to_string(), serde_json::Value::Object(arnm));
+            }
+            m
+        };
+        let seed_json = serde_json::json!({
+            "principal_account": bundle.principal_account,
+            "resource_account": bundle.resource_account,
+            "resource_policy": {
+                "Version": "2012-10-17",
+                "Statement": [{
+                    "Effect": "Deny",
+                    "Principal": { "AWS": [principal] },
+                    "Action": [action],
+                    "Resource": [resource],
+                    "Condition": probe_conds
+                }]
+            }
+        })
+        .to_string();
+        let Ok(ParsedIamInput::Bundle(seed_bundle)) = parse_iam_json("seed.json", &seed_json)
+        else {
+            panic!("seed parse failed");
+        };
+        let arenas = IamDfaArenas::build(&[&bundle, &seed_bundle]).unwrap();
+        let mut ob = SmtObligation::new("iam_vec");
+        let mut ctx = IamRequestCtx::new(&arenas, &mut ob);
+        let eff = lower_6_layer_allow(&bundle, &mut ctx).unwrap();
+
+        let p_idx = arenas
+            .principal_idx(&PatternSpec::Glob {
+                pattern: proofvouch::domains::iam::conditions::normalize_principal_pattern(
+                    principal,
+                ),
+                case_insensitive: false,
+            })
+            .or_else(|| {
+                arenas.principal_idx(&PatternSpec::Exact {
+                    value: principal.to_string(),
+                    case_insensitive: false,
+                })
+            })
+            .unwrap();
+        let a_idx = arenas
+            .action_idx(&PatternSpec::Glob {
+                pattern: action.to_string(),
+                case_insensitive: true,
+            })
+            .unwrap();
+        let r_idx = arenas
+            .resource_idx(&PatternSpec::Glob {
+                pattern: resource.to_string(),
+                case_insensitive: false,
+            })
+            .unwrap();
+
+        ctx.ob.assert(
+            arenas
+                .principal_part
+                .match_expr_single("req__principal", p_idx),
+        );
+        ctx.ob
+            .assert(arenas.action_part.match_expr_single("req__action", a_idx));
+        ctx.ob.assert(
+            arenas
+                .resource_part
+                .match_expr_single("req__resource", r_idx),
+        );
+
+        for (k, v) in present_str_kv {
+            let kid = ctx.key_id(k);
+            let pvar = ctx.ensure_present_var(&kid);
+            ctx.ob.assert(SmtExpr::var(&pvar));
+            let sidx = arenas
+                .cond_str_idx(&PatternSpec::Exact {
+                    value: (*v).to_string(),
+                    case_insensitive: false,
+                })
+                .unwrap();
+            ctx.ob.assert(
+                arenas
+                    .cond_str_part
+                    .match_expr_single(&format!("ctx__{kid}__str"), sidx),
+            );
+        }
+        for (k, vs) in present_set_kv {
+            let kid = ctx.key_id(k);
+            let pvar = format!("ctx__{kid}__present");
+            let set_v = format!("ctx__{kid}__set");
+            if vs.is_empty() {
+                ctx.ob.assert(SmtExpr::not(SmtExpr::var(&pvar)));
+            } else {
+                ctx.ob.assert(SmtExpr::var(&pvar));
+                let mut wanted_classes = std::collections::BTreeSet::new();
+                for elem in *vs {
+                    let sidx = arenas
+                        .cond_str_idx(&PatternSpec::Exact {
+                            value: (*elem).to_string(),
+                            case_insensitive: false,
+                        })
+                        .unwrap();
+                    let bit = 1_u64 << sidx;
+                    let cls = arenas
+                        .cond_str_part
+                        .classes
+                        .iter()
+                        .find(|c| (c.mask & bit) != 0)
+                        .unwrap()
+                        .index;
+                    wanted_classes.insert(cls);
+                }
+                for c in &arenas.cond_str_part.classes {
+                    let mb = SmtExpr::var(format!("{set_v}__mb_{}", c.index));
+                    if wanted_classes.contains(&c.index) {
+                        ctx.ob.assert(mb);
+                    } else {
+                        ctx.ob.assert(SmtExpr::not(mb));
+                    }
+                }
+            }
+        }
+        for (k, ip_raw) in present_ip_kv {
+            let kid = ctx.key_id(k);
+            let pvar = ctx.ensure_present_var(&kid);
+            let (net, _mask, is_v4) =
+                proofvouch::domains::iam::conditions::parse_cidr_128(ip_raw).unwrap();
+            ctx.ob.assert(SmtExpr::var(&pvar));
+            ctx.ob.assert(if is_v4 {
+                SmtExpr::var(format!("ctx__{kid}__ipv4"))
+            } else {
+                SmtExpr::not(SmtExpr::var(format!("ctx__{kid}__ipv4")))
+            });
+            ctx.ob.assert(SmtExpr::eq(
+                SmtExpr::var(format!("ctx__{kid}__ip128")),
+                SmtExpr::BvLit128(net, 128),
+            ));
+        }
+        for (k, arn_raw) in present_arn_kv {
+            let kid = ctx.key_id(k);
+            let pvar = ctx.ensure_present_var(&kid);
+            ctx.ob.assert(SmtExpr::var(&pvar));
+            let aidx = arenas.cond_arn_idx(arn_raw, false).unwrap();
+            ctx.ob.assert(
+                arenas
+                    .cond_arn_part
+                    .match_arn_expr(&format!("ctx__{kid}__arn"), aidx),
+            );
+        }
+        for mk in missing_keys {
+            let kid = ctx.key_id(mk);
+            let pvar = ctx.ensure_present_var(&kid);
+            ctx.ob.assert(SmtExpr::not(SmtExpr::var(&pvar)));
+        }
+        ctx.ob.assert(eff);
+        matches!(pool.solve(ctx.ob, &cfg), SolveVerdict::Sat { .. })
+    };
+
+    let mut total_vectors = 0usize;
+
+    // 1. 48 Combinatorial 6-Layer Architecture Truth-Table Vectors:
+    //    (same_acct in [true, false])
+    //    x (id_allow in [false, true])
+    //    x (res_grant in ["none", "direct_user", "role", "acct_root"])
+    //    x (pb_allow in [true, false])
+    //    x (scp_allow in [true, false]) -> wait: 2 * 2 * 4 * 2 * 2 = 64 6-layer bundles!
+    for same_acct in [true, false] {
+        let prin_acct = if same_acct {
+            "111122223333"
+        } else {
+            "222233334444"
+        };
+        let res_acct = "111122223333";
+        let caller_user = format!("arn:aws:iam::{prin_acct}:user/alice");
+        let caller_role = format!("arn:aws:iam::{prin_acct}:role/app-role");
+
+        for id_allow in [false, true] {
+            for res_kind in ["none", "direct_user", "role", "acct_root"] {
+                for pb_allow in [true, false] {
+                    for scp_allow in [true, false] {
+                        let caller = if res_kind == "role" {
+                            caller_role.as_str()
+                        } else {
+                            caller_user.as_str()
+                        };
+                        let id_stmt = if id_allow {
+                            serde_json::json!([{"Effect":"Allow","Action":"s3:GetObject","Resource":"arn:aws:s3:::b/k"}])
+                        } else {
+                            serde_json::json!([{"Effect":"Allow","Action":"ec2:DescribeInstances","Resource":"*"}])
+                        };
+                        let pb_doc = if pb_allow {
+                            serde_json::json!({"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:*","Resource":"*"}]})
+                        } else {
+                            serde_json::json!({"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"ec2:*","Resource":"*"}]})
+                        };
+                        let scp_doc = if scp_allow {
+                            serde_json::json!([{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"*","Resource":"*"}]}])
+                        } else {
+                            serde_json::json!([{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"ec2:*","Resource":"*"}]}])
+                        };
+                        let res_doc = match res_kind {
+                            "none" => serde_json::Value::Null,
+                            "direct_user" => serde_json::json!({
+                                "Version":"2012-10-17",
+                                "Statement":[{"Effect":"Allow","Principal":{"AWS": caller_user},"Action":"s3:GetObject","Resource":"arn:aws:s3:::b/k"}]
+                            }),
+                            "role" => serde_json::json!({
+                                "Version":"2012-10-17",
+                                "Statement":[{"Effect":"Allow","Principal":{"AWS": caller_role},"Action":"s3:GetObject","Resource":"arn:aws:s3:::b/k"}]
+                            }),
+                            "acct_root" => serde_json::json!({
+                                "Version":"2012-10-17",
+                                "Statement":[{"Effect":"Allow","Principal":{"AWS": prin_acct},"Action":"s3:GetObject","Resource":"arn:aws:s3:::b/k"}]
+                            }),
+                            _ => unreachable!(),
+                        };
+
+                        let bundle_str = serde_json::json!({
+                            "principal_account": prin_acct,
+                            "resource_account": res_acct,
+                            "identity_policies": [{"Version":"2012-10-17","Statement": id_stmt}],
+                            "permissions_boundary": pb_doc,
+                            "scp_policies": scp_doc,
+                            "resource_policy": res_doc,
+                        })
+                        .to_string();
+
+                        // Independent AWS IAM specification truth-table oracle:
+                        let eff_id = id_allow && pb_allow;
+                        let expected_allow = if !scp_allow {
+                            false
+                        } else if res_kind == "none" {
+                            same_acct && eff_id
+                        } else if same_acct {
+                            match res_kind {
+                                "direct_user" => true, // Same-account direct IAM user grant bypasses PB implicit deny!
+                                "role" => eff_id || pb_allow, // Same-account role resource grant still bounded by PB!
+                                "acct_root" => eff_id, // Same-account root delegation requires Eff_Id!
+                                _ => false,
+                            }
+                        } else {
+                            // Cross-account requires BOTH Eff_Id AND resource policy grant!
+                            eff_id && matches!(res_kind, "direct_user" | "role" | "acct_root")
+                        };
+
+                        let actual = eval_z3_request(
+                            &bundle_str,
+                            caller,
+                            "s3:GetObject",
+                            "arn:aws:s3:::b/k",
+                            &[],
+                            &[],
+                            &[],
+                            &[],
+                            &[],
+                        );
+                        assert_eq!(
+                            actual, expected_allow,
+                            "IAM 6-layer mismatch: same_acct={same_acct}, id_allow={id_allow}, res_kind={res_kind}, pb_allow={pb_allow}, scp_allow={scp_allow}"
+                        );
+                        total_vectors += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. 20+ Condition Algebra, CIDR Disjointness, ArnLike 6-Segment & Explicit Deny Vectors
+    // 2a. Explicit Deny dominance across RCP and Session Policy (4 vectors)
+    for (deny_layer, expected) in [
+        ("none", true),
+        ("rcp", false),
+        ("session", false),
+        ("pb_deny", false),
+    ] {
+        let rcp = if deny_layer == "rcp" {
+            serde_json::json!([{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"*","Resource":"*"},{"Effect":"Deny","Action":"s3:*","Resource":"*"}]}])
+        } else {
+            serde_json::json!([])
+        };
+        let sess = if deny_layer == "session" {
+            serde_json::json!({"Version":"2012-10-17","Statement":[{"Effect":"Deny","Action":"s3:GetObject","Resource":"*"}]})
+        } else {
+            serde_json::Value::Null
+        };
+        let pb = if deny_layer == "pb_deny" {
+            serde_json::json!({"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"*","Resource":"*"},{"Effect":"Deny","Action":"s3:GetObject","Resource":"*"}]})
+        } else {
+            serde_json::Value::Null
+        };
+        let b = serde_json::json!({
+            "principal_account": "111122223333",
+            "resource_account": "111122223333",
+            "identity_policies": [{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:GetObject","Resource":"arn:aws:s3:::b/k"}]}],
+            "resource_policy": {"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"AWS":"arn:aws:iam::111122223333:user/alice"},"Action":"s3:GetObject","Resource":"arn:aws:s3:::b/k"}]},
+            "rcp_policies": rcp,
+            "session_policy": sess,
+            "permissions_boundary": pb,
+        }).to_string();
+        assert_eq!(
+            eval_z3_request(
+                &b,
+                "arn:aws:iam::111122223333:user/alice",
+                "s3:GetObject",
+                "arn:aws:s3:::b/k",
+                &[],
+                &[],
+                &[],
+                &[],
+                &[]
+            ),
+            expected,
+            "Explicit deny layer={deny_layer}"
+        );
+        total_vectors += 1;
+    }
+
+    // 2b. StringEquals vs StringEqualsIfExists vs StringNotEquals on missing/matching/non-matching key (9 vectors)
+    for (op, missing_exp, match_exp, other_exp) in [
+        ("StringEquals", false, true, false),
+        ("StringEqualsIfExists", true, true, false),
+        ("StringNotEquals", true, false, true),
+    ] {
+        let b = serde_json::json!({
+            "Version": "2012-10-17",
+            "Statement": [{
+                "Effect": "Allow",
+                "Action": "s3:GetObject",
+                "Resource": "arn:aws:s3:::b/k",
+                "Condition": { op: { "aws:PrincipalOrgID": "o-trusted" } }
+            }]
+        })
+        .to_string();
+        assert_eq!(
+            eval_z3_request(
+                &b,
+                "arn:aws:iam::111122223333:user/alice",
+                "s3:GetObject",
+                "arn:aws:s3:::b/k",
+                &[],
+                &[],
+                &[],
+                &[],
+                &["aws:PrincipalOrgID"]
+            ),
+            missing_exp,
+            "{op} missing"
+        );
+        assert_eq!(
+            eval_z3_request(
+                &b,
+                "arn:aws:iam::111122223333:user/alice",
+                "s3:GetObject",
+                "arn:aws:s3:::b/k",
+                &[("aws:PrincipalOrgID", "o-trusted")],
+                &[],
+                &[],
+                &[],
+                &[]
+            ),
+            match_exp,
+            "{op} matching"
+        );
+        assert_eq!(
+            eval_z3_request(
+                &b,
+                "arn:aws:iam::111122223333:user/alice",
+                "s3:GetObject",
+                "arn:aws:s3:::b/k",
+                &[("aws:PrincipalOrgID", "o-untrusted")],
+                &[],
+                &[],
+                &[],
+                &[]
+            ),
+            other_exp,
+            "{op} non-matching"
+        );
+        total_vectors += 3;
+    }
+
+    // 2c. ForAllValues vs ForAnyValue on empty, subset, and mixed sets (6 vectors)
+    for (op, empty_exp, subset_exp, mixed_exp) in [
+        ("ForAllValues:StringEquals", true, true, false),
+        ("ForAnyValue:StringEquals", false, true, true),
+    ] {
+        let b = serde_json::json!({
+            "Version": "2012-10-17",
+            "Statement": [{
+                "Effect": "Allow",
+                "Action": "s3:GetObject",
+                "Resource": "arn:aws:s3:::b/k",
+                "Condition": { op: { "aws:TagKeys": ["env", "team"] } }
+            }]
+        })
+        .to_string();
+        assert_eq!(
+            eval_z3_request(
+                &b,
+                "arn:aws:iam::111122223333:user/alice",
+                "s3:GetObject",
+                "arn:aws:s3:::b/k",
+                &[],
+                &[("aws:TagKeys", &[])],
+                &[],
+                &[],
+                &[]
+            ),
+            empty_exp,
+            "{op} empty"
+        );
+        assert_eq!(
+            eval_z3_request(
+                &b,
+                "arn:aws:iam::111122223333:user/alice",
+                "s3:GetObject",
+                "arn:aws:s3:::b/k",
+                &[],
+                &[("aws:TagKeys", &["env"])],
+                &[],
+                &[],
+                &[]
+            ),
+            subset_exp,
+            "{op} subset"
+        );
+        assert_eq!(
+            eval_z3_request(
+                &b,
+                "arn:aws:iam::111122223333:user/alice",
+                "s3:GetObject",
+                "arn:aws:s3:::b/k",
+                &[],
+                &[("aws:TagKeys", &["env", "rogue"])],
+                &[],
+                &[],
+                &[]
+            ),
+            mixed_exp,
+            "{op} mixed"
+        );
+        total_vectors += 3;
+    }
+
+    // 2d. IPv4 vs IPv6 128-bit CIDR family disjointness + 6-segment ArnLike (5 vectors)
+    let cidr_b = serde_json::json!({
+        "Version": "2012-10-17",
+        "Statement": [{
+            "Effect": "Allow",
+            "Action": "s3:GetObject",
+            "Resource": "arn:aws:s3:::b/k",
+            "Condition": { "IpAddress": { "aws:SourceIp": "0.0.0.0/0" } }
+        }]
+    })
+    .to_string();
+    assert!(eval_z3_request(
+        &cidr_b,
+        "arn:aws:iam::111122223333:user/alice",
+        "s3:GetObject",
+        "arn:aws:s3:::b/k",
+        &[],
+        &[],
+        &[("aws:SourceIp", "203.0.113.7")],
+        &[],
+        &[]
+    ));
+    // IPv4 0.0.0.0/0 MUST NOT match an IPv6 request address!
+    assert!(!eval_z3_request(
+        &cidr_b,
+        "arn:aws:iam::111122223333:user/alice",
+        "s3:GetObject",
+        "arn:aws:s3:::b/k",
+        &[],
+        &[],
+        &[("aws:SourceIp", "2001:db8::1")],
+        &[],
+        &[]
+    ));
+    total_vectors += 2;
+
+    let arn_b = serde_json::json!({
+        "Version": "2012-10-17",
+        "Statement": [{
+            "Effect": "Allow",
+            "Action": "s3:GetObject",
+            "Resource": "arn:aws:s3:::b/k",
+            "Condition": { "ArnLike": { "aws:SourceArn": "arn:aws:s3:*:111122223333:bucket/*" } }
+        }]
+    })
+    .to_string();
+    assert!(eval_z3_request(
+        &arn_b,
+        "arn:aws:iam::111122223333:user/alice",
+        "s3:GetObject",
+        "arn:aws:s3:::b/k",
+        &[],
+        &[],
+        &[],
+        &[(
+            "aws:SourceArn",
+            "arn:aws:s3:us-west-2:111122223333:bucket/sub:colon/obj"
+        )],
+        &[]
+    ));
+    assert!(!eval_z3_request(
+        &arn_b,
+        "arn:aws:iam::111122223333:user/alice",
+        "s3:GetObject",
+        "arn:aws:s3:::b/k",
+        &[],
+        &[],
+        &[],
+        &[(
+            "aws:SourceArn",
+            "arn:aws:s3:us-west-2:999988887777:bucket/obj"
+        )],
+        &[]
+    ));
+    total_vectors += 2;
+
+    // 2e. High-level bundle safety proof with Action:* in same-account root delegation
+    let root_delegated_star = r#"{
       "principal_account": "111122223333",
       "resource_account": "111122223333",
       "identity_policies": [
@@ -682,80 +1310,25 @@ fn oracle_3_aws_iam_6_layer_truth_table_conformance() {
           {
             "Effect": "Allow",
             "Principal": { "AWS": "111122223333" },
-            "Action": "s3:*",
-            "Resource": "arn:aws:s3:::logs/*"
+            "Action": "*",
+            "Resource": "*"
           }
         ]
       }
     }"#;
-    let env_a = verify_iam_str("root-delegation.json", root_delegated_only, &pool, &cfg);
-    assert_eq!(env_a.status, ProofStatus::Proved, "{:?}", env_a.findings);
+    let env_root = verify_iam_str("root-star.json", root_delegated_star, &pool, &cfg);
+    assert_eq!(
+        env_root.status,
+        ProofStatus::Proved,
+        "{:?}",
+        env_root.findings
+    );
+    total_vectors += 1;
 
-    // Vector B: Permissions Boundary blocks wildcard Identity Policy from granting `iam:CreateAccessKey`!
-    let pb_clamped = r#"{
-      "principal_account": "111122223333",
-      "resource_account": "111122223333",
-      "identity_policies": [
-        {
-          "Version": "2012-10-17",
-          "Statement": [{ "Effect": "Allow", "Action": "*", "Resource": "*" }]
-        }
-      ],
-      "permissions_boundary": {
-        "Version": "2012-10-17",
-        "Statement": [{ "Effect": "Allow", "Action": ["s3:GetObject"], "Resource": "arn:aws:s3:::app/*" }]
-      }
-    }"#;
-    let env_b = verify_iam_str("pb-clamped.json", pb_clamped, &pool, &cfg);
-    assert_eq!(env_b.status, ProofStatus::Proved, "{:?}", env_b.findings);
-
-    // Vector C: SCP guardrail blocks wildcard Identity Policy from granting `iam:*`!
-    let scp_clamped = r#"{
-      "principal_account": "111122223333",
-      "resource_account": "111122223333",
-      "identity_policies": [
-        {
-          "Version": "2012-10-17",
-          "Statement": [{ "Effect": "Allow", "Action": "*", "Resource": "*" }]
-        }
-      ],
-      "scp_policies": [
-        {
-          "Version": "2012-10-17",
-          "Statement": [
-            { "Effect": "Allow", "Action": ["s3:*", "ec2:*"], "Resource": "*" },
-            { "Effect": "Deny", "Action": "iam:*", "Resource": "*" }
-          ]
-        }
-      ]
-    }"#;
-    let env_c = verify_iam_str("scp-clamped.json", scp_clamped, &pool, &cfg);
-    assert_eq!(env_c.status, ProofStatus::Proved, "{:?}", env_c.findings);
-
-    // Vector D: Cross-account wildcard Identity Policy STILL blocked when target Resource Policy only allows s3:GetObject to specific role!
-    let cross_acct = r#"{
-      "principal_account": "222233334444",
-      "resource_account": "111122223333",
-      "identity_policies": [
-        {
-          "Version": "2012-10-17",
-          "Statement": [{ "Effect": "Allow", "Action": "*", "Resource": "*" }]
-        }
-      ],
-      "resource_policy": {
-        "Version": "2012-10-17",
-        "Statement": [
-          {
-            "Effect": "Allow",
-            "Principal": { "AWS": "arn:aws:iam::222233334444:role/app-role" },
-            "Action": "s3:GetObject",
-            "Resource": "arn:aws:s3:::shared-data/*"
-          }
-        ]
-      }
-    }"#;
-    let env_d = verify_iam_str("cross-acct.json", cross_acct, &pool, &cfg);
-    assert_eq!(env_d.status, ProofStatus::Proved, "{:?}", env_d.findings);
+    assert!(
+        total_vectors >= 88,
+        "Expected >= 80 AWS IAM truth-table vectors, ran {total_vectors}"
+    );
 }
 
 /// Oracle 4: Executes Z3-synthesized PostgreSQL RLS counterexample rows and session JWTs
@@ -940,6 +1513,20 @@ UPDATE public.secrets_vault SET owner_id = '{h_new_owner}'::uuid;
 RESET ROLE;
 SELECT 'HIJACKED_OWNER=' || owner_id::text FROM public.secrets_vault WHERE id = 2;
 COMMIT;
+-- Test 3: Prove `FOR UPDATE USING (true) WITH CHECK (owner_id = auth.uid())` cross-tenant row takeover
+-- allows Mallory (`00000000-0000-0000-0000-000000000099`) to overwrite and steal Alice's row!
+DROP POLICY vault_update_hijack ON public.secrets_vault;
+CREATE POLICY vault_update_takeover ON public.secrets_vault
+    FOR UPDATE TO authenticated
+    USING (true)
+    WITH CHECK (owner_id = auth.uid());
+BEGIN;
+SET LOCAL ROLE authenticated;
+SELECT set_config('request.jwt.claim.sub', '00000000-0000-0000-0000-000000000099', true);
+UPDATE public.secrets_vault SET owner_id = '00000000-0000-0000-0000-000000000099'::uuid;
+RESET ROLE;
+SELECT 'STOLEN_OWNER=' || owner_id::text FROM public.secrets_vault WHERE id = 2;
+COMMIT;
 "#
     );
 
@@ -973,5 +1560,9 @@ COMMIT;
     assert!(
         stdout.contains(&format!("HIJACKED_OWNER={h_new_owner}")),
         "Real PostgreSQL did not allow tenant hijack: {stdout}"
+    );
+    assert!(
+        stdout.contains("STOLEN_OWNER=00000000-0000-0000-0000-000000000099"),
+        "Real PostgreSQL did not allow UPDATE USING row takeover: {stdout}"
     );
 }

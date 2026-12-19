@@ -31,6 +31,7 @@ pub enum ParamScalar {
 pub struct FnParam {
     pub name: String,
     pub ty: ParamType,
+    pub default: Option<IrExpr>,
 }
 
 #[derive(Debug, Clone)]
@@ -303,7 +304,15 @@ impl<'a> SymBuilder<'a> {
     }
 
     fn execute_function(&mut self, stmts: &[IrStmt]) -> Result<SymExecOutput, UnsupportedFnReason> {
-        let mut env = self.param_env.clone();
+        let env = self.param_env.clone();
+        self.execute_function_with_env(stmts, env)
+    }
+
+    fn execute_function_with_env(
+        &mut self,
+        stmts: &[IrStmt],
+        mut env: BTreeMap<String, SymVal>,
+    ) -> Result<SymExecOutput, UnsupportedFnReason> {
         let mut returns: Vec<(SmtExpr, SymVal)> = Vec::new();
         let mut throws: Vec<SmtExpr> = Vec::new();
 
@@ -1056,7 +1065,12 @@ pub fn verify_parsed_functions(
     let mut verified_any = false;
 
     for func in functions {
+        let has_loop_inv = matches!(
+            &func.body,
+            Err(r) if r.code == "CODE_LOOP_INVARIANT_V02"
+        );
         let should_verify = func.has_explicit_contracts()
+            || has_loop_inv
             || (func.body.is_ok() && (func.has_division_or_mod || func.has_guarded_branches));
         if !should_verify {
             continue;
@@ -1483,11 +1497,16 @@ fn verify_single_function(
 
 /// Proves functional equivalence (`SAT(old(x) != new(x))`) across pairs of refactored
 /// pure functions matched by name (or a single pair when both files define 1 function).
+/// When `strict_all_functions` is `true` (`verify-equiv`), any out-of-fragment function
+/// fails closed; when `false` (automatic `--diff` / `hook`), unannotated impure application
+/// functions (e.g. `async`, `string`, I/O) are skipped unless baseline was a pure function
+/// or explicit `@requires`/`@ensures`/`@invariant` annotations are present.
 pub fn verify_functions_equivalence(
     file_label: &str,
     old_fns: &[ParsedFunction],
     new_fns: &[ParsedFunction],
     target_fn_name: Option<&str>,
+    strict_all_functions: bool,
     pool: &SolverPool,
     cfg: &VerifyConfig,
 ) -> VerificationEnvelope {
@@ -1509,7 +1528,7 @@ pub fn verify_functions_equivalence(
                 "Pass a function name present in both versions or omit --function to compare all matching functions.",
             );
         }
-    } else if old_fns.len() == 1 && new_fns.len() == 1 {
+    } else if strict_all_functions && old_fns.len() == 1 && new_fns.len() == 1 {
         pairs.push((&old_fns[0], &new_fns[0]));
     } else {
         for nf in new_fns {
@@ -1526,9 +1545,17 @@ pub fn verify_functions_equivalence(
     }
 
     for (old_fn, new_fn) in pairs {
+        let has_contracts = old_fn.has_explicit_contracts()
+            || new_fn.has_explicit_contracts()
+            || matches!(&old_fn.body, Err(r) if r.code == "CODE_LOOP_INVARIANT_V02")
+            || matches!(&new_fn.body, Err(r) if r.code == "CODE_LOOP_INVARIANT_V02");
+
         let old_stmts = match &old_fn.body {
             Ok(s) => s,
             Err(r) => {
+                if !strict_all_functions && !has_contracts {
+                    continue;
+                }
                 record_fn_oof(old_fn, r, cfg, &mut findings, &mut obligations);
                 continue;
             }
@@ -1536,6 +1563,16 @@ pub fn verify_functions_equivalence(
         let new_stmts = match &new_fn.body {
             Ok(s) => s,
             Err(r) => {
+                // In automatic `--diff`/`hook`, check if `old_fn` was actually a self-contained pure function first
+                if !strict_all_functions && !has_contracts {
+                    let mut probe_ob = SmtObligation::new("probe_old");
+                    let old_was_pure = SymBuilder::new(old_fn, cfg, &mut probe_ob)
+                        .and_then(|mut b| b.execute_function(old_stmts))
+                        .is_ok();
+                    if !old_was_pure {
+                        continue;
+                    }
+                }
                 record_fn_oof(new_fn, r, cfg, &mut findings, &mut obligations);
                 continue;
             }
@@ -1561,6 +1598,30 @@ pub fn verify_functions_equivalence(
             continue;
         }
 
+        if let Some((op, np)) = old_fn
+            .params
+            .iter()
+            .zip(new_fn.params.iter())
+            .find(|(op, np)| op.default.is_some() != np.default.is_some())
+        {
+            findings.push(Finding {
+                id: "CODE_EQUIVALENCE_DIVERGENCE".to_string(),
+                domain: DomainKind::Contracts,
+                severity: Severity::High,
+                title: format!(
+                    "Function '{}' changed optional default-argument presence on parameter '{}' ('{}')",
+                    new_fn.name, np.name, op.name
+                ),
+                span: new_fn.span.clone(),
+                witness: None,
+                smt2_sha256: None,
+                remediation:
+                    "Preserve default parameter optionality across behavior-preserving refactors."
+                        .to_string(),
+            });
+            continue;
+        }
+
         // Synthesize merged parameter metadata (preserving canonical parameter names from `new_fn`
         // and aliasing `old_fn` parameter names if renamed!)
         let mut merged_fn = new_fn.clone();
@@ -1572,6 +1633,9 @@ pub fn verify_functions_equivalence(
         let mut builder = match SymBuilder::new(&merged_fn, cfg, &mut ob) {
             Ok(b) => b,
             Err(r) => {
+                if !strict_all_functions && !has_contracts {
+                    continue;
+                }
                 record_fn_oof(new_fn, &r, cfg, &mut findings, &mut obligations);
                 continue;
             }
@@ -1598,16 +1662,93 @@ pub fn verify_functions_equivalence(
             }
         }
 
-        let out_old = match builder.execute_function(old_stmts) {
+        // Model optional default parameter expressions so `f(x)` (omitted arg) and `f(x, y)` (explicit arg)
+        // are both verified for behavioral equivalence!
+        let mut env_old = builder.param_env.clone();
+        let mut env_new = builder.param_env.clone();
+        let mut default_eval_err: Option<(bool, UnsupportedFnReason)> = None;
+        let mut default_omitted_vars: Vec<(String, String)> = Vec::new();
+
+        for (op, np) in old_fn.params.iter().zip(new_fn.params.iter()) {
+            if let (Some(old_def), Some(new_def)) = (&op.default, &np.default) {
+                let omitted_smt = format!("arg__{}__omitted", np.name);
+                builder.ob.declare_const(&omitted_smt, SmtSort::Bool);
+                builder.ob.minimize(SmtExpr::ite(
+                    SmtExpr::var(&omitted_smt),
+                    SmtExpr::IntLit(1),
+                    SmtExpr::IntLit(0),
+                ));
+                let omitted_guard = SmtExpr::var(&omitted_smt);
+                let old_def_val = match builder.eval_ir_expr(old_def, &omitted_guard, &env_old) {
+                    Ok(v) => v,
+                    Err(r) => {
+                        default_eval_err = Some((true, r));
+                        break;
+                    }
+                };
+                if let Some(base_old_sv) = env_old.get(&op.name).cloned() {
+                    if let Ok(merged) = merge_sym_val(&omitted_guard, old_def_val, base_old_sv) {
+                        env_old.insert(op.name.clone(), merged);
+                    }
+                }
+                default_omitted_vars.push((omitted_smt, format!("{}_omitted", np.name)));
+                let _ = new_def;
+            }
+        }
+        if let Some((is_old, r)) = default_eval_err {
+            if !strict_all_functions && !has_contracts {
+                continue;
+            }
+            record_fn_oof(
+                if is_old { old_fn } else { new_fn },
+                &r,
+                cfg,
+                &mut findings,
+                &mut obligations,
+            );
+            continue;
+        }
+
+        let out_old = match builder.execute_function_with_env(old_stmts, env_old) {
             Ok(o) => o,
             Err(r) => {
+                if !strict_all_functions && !has_contracts {
+                    continue;
+                }
                 record_fn_oof(old_fn, &r, cfg, &mut findings, &mut obligations);
                 continue;
             }
         };
         builder.div_sites.clear();
         builder.overflow_sites.clear();
-        let out_new = match builder.execute_function(new_stmts) {
+
+        let mut new_def_err: Option<UnsupportedFnReason> = None;
+        for (op, np) in old_fn.params.iter().zip(new_fn.params.iter()) {
+            if let (Some(_), Some(new_def)) = (&op.default, &np.default) {
+                let omitted_guard = SmtExpr::var(format!("arg__{}__omitted", np.name));
+                match builder.eval_ir_expr(new_def, &omitted_guard, &env_new) {
+                    Ok(new_def_val) => {
+                        if let Some(base_new_sv) = env_new.get(&np.name).cloned() {
+                            if let Ok(merged) =
+                                merge_sym_val(&omitted_guard, new_def_val, base_new_sv)
+                            {
+                                env_new.insert(np.name.clone(), merged);
+                            }
+                        }
+                    }
+                    Err(r) => {
+                        new_def_err = Some(r);
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some(r) = new_def_err {
+            record_fn_oof(new_fn, &r, cfg, &mut findings, &mut obligations);
+            continue;
+        }
+
+        let out_new = match builder.execute_function_with_env(new_stmts, env_new) {
             Ok(o) => o,
             Err(r) => {
                 record_fn_oof(new_fn, &r, cfg, &mut findings, &mut obligations);
@@ -1650,7 +1791,7 @@ pub fn verify_functions_equivalence(
             continue;
         };
 
-        // Inputs where baseline did NOT divide by zero
+        // Inputs where baseline did NOT divide by zero (and in TS i53 mode, did NOT overflow MAX_SAFE_INTEGER)
         let old_no_div0 = SmtExpr::and(
             out_old
                 .div_sites
@@ -1670,7 +1811,47 @@ pub fn verify_functions_equivalence(
                 .collect(),
         );
 
-        let mut extra_vars: Vec<(&str, &str)> = Vec::new();
+        let (old_no_overflow, new_has_overflow) =
+            if new_fn.lang == ContractLang::TypeScript && cfg.ts_int_model == TsIntModel::I53 {
+                let old_ok = SmtExpr::and(
+                    out_old
+                        .overflow_sites
+                        .iter()
+                        .map(|(r, v, _)| {
+                            SmtExpr::implies(
+                                r.clone(),
+                                SmtExpr::Le(
+                                    Box::new(SmtExpr::Abs(Box::new(v.clone()))),
+                                    Box::new(SmtExpr::IntLit(JS_MAX_SAFE_INTEGER)),
+                                ),
+                            )
+                        })
+                        .collect(),
+                );
+                let new_ov = SmtExpr::or(
+                    out_new
+                        .overflow_sites
+                        .iter()
+                        .map(|(r, v, _)| {
+                            SmtExpr::and(vec![
+                                r.clone(),
+                                SmtExpr::Gt(
+                                    Box::new(SmtExpr::Abs(Box::new(v.clone()))),
+                                    Box::new(SmtExpr::IntLit(JS_MAX_SAFE_INTEGER)),
+                                ),
+                            ])
+                        })
+                        .collect(),
+                );
+                (old_ok, new_ov)
+            } else {
+                (SmtExpr::BoolLit(true), SmtExpr::BoolLit(false))
+            };
+
+        let mut extra_vars: Vec<(&str, &str)> = default_omitted_vars
+            .iter()
+            .map(|(s, l)| (s.as_str(), l.as_str()))
+            .collect();
         let val_mismatch = match (&out_old.result_val, &out_new.result_val) {
             (Some(SymVal::Int(ro)), Some(SymVal::Int(rn))) => {
                 builder.ob.declare_const("equiv__old_result", SmtSort::Int);
@@ -1714,6 +1895,7 @@ pub fn verify_functions_equivalence(
 
         let diverged = SmtExpr::or(vec![
             new_has_div0,
+            new_has_overflow,
             status_mismatch,
             SmtExpr::and(vec![
                 out_old.returned_guard,
@@ -1722,9 +1904,12 @@ pub fn verify_functions_equivalence(
             ]),
         ]);
 
-        builder
-            .ob
-            .assert(SmtExpr::and(vec![pre, old_no_div0, diverged]));
+        builder.ob.assert(SmtExpr::and(vec![
+            pre,
+            old_no_div0,
+            old_no_overflow,
+            diverged,
+        ]));
 
         dispatch_contract_proof(
             pool,

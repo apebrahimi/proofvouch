@@ -129,7 +129,14 @@ fn lower_py_function(
         };
     }
 
-    let params = match lower_py_params(&fdef.parameters, class_records, file_label, source) {
+    let mut flags = PyLowerFlags::default();
+    let params = match lower_py_params(
+        &fdef.parameters,
+        class_records,
+        file_label,
+        source,
+        &mut flags,
+    ) {
         Ok(p) => p,
         Err(reason) => {
             return ParsedFunction {
@@ -145,7 +152,6 @@ fn lower_py_function(
         }
     };
 
-    let mut flags = PyLowerFlags::default();
     let lowered_body = lower_py_stmts(body_slice, file_label, source, &mut flags);
 
     ParsedFunction {
@@ -165,6 +171,7 @@ fn lower_py_params(
     class_records: &BTreeMap<String, BTreeMap<String, ParamScalar>>,
     file_label: &str,
     source: &str,
+    flags: &mut PyLowerFlags,
 ) -> Result<Vec<FnParam>, UnsupportedFnReason> {
     if params.vararg.is_some() || params.kwarg.is_some() {
         return Err(UnsupportedFnReason {
@@ -186,6 +193,10 @@ fn lower_py_params(
         if pname == "self" || pname == "cls" {
             continue;
         }
+        let default = match pwd.default.as_deref() {
+            Some(def_expr) => Some(lower_py_expr(def_expr, file_label, source, flags)?),
+            None => None,
+        };
         let ty = match pwd.parameter.annotation.as_deref() {
             Some(Expr::Name(n)) => match n.id.as_str() {
                 "bool" => ParamType::Bool,
@@ -224,7 +235,11 @@ fn lower_py_params(
             }
             _ => ParamType::Int,
         };
-        out.push(FnParam { name: pname, ty });
+        out.push(FnParam {
+            name: pname,
+            ty,
+            default,
+        });
     }
     Ok(out)
 }

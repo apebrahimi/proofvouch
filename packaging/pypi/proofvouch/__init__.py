@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import importlib.util
 import os
 import platform
 import shutil
@@ -38,15 +39,26 @@ def _fetch(url: str) -> bytes:
         return resp.read()
 
 
-def _discover_bundled_z3() -> str | None:
-    if os.environ.get("PROOFVOUCH_Z3_BIN") or shutil.which("z3"):
-        return None
+def _discover_bundled_z3() -> tuple[str | None, str | None]:
+    if os.environ.get("PROOFVOUCH_Z3_BIN") or os.environ.get("PROOFVOUCH_Z3_PATH") or shutil.which("z3"):
+        return None, None
+    exe_name = "z3.exe" if os.name == "nt" else "z3"
     scripts_dir = sysconfig.get_path("scripts")
     if scripts_dir:
-        cand = Path(scripts_dir) / ("z3.exe" if os.name == "nt" else "z3")
+        cand = Path(scripts_dir) / exe_name
         if cand.is_file():
-            return str(cand)
-    return None
+            return str(cand), None
+    try:
+        spec = importlib.util.find_spec("z3")
+        if spec and spec.origin:
+            pkg_dir = Path(spec.origin).resolve().parent
+            cand = pkg_dir / "bin" / exe_name
+            if cand.is_file():
+                lib_dir = pkg_dir / "lib"
+                return str(cand), (str(lib_dir) if lib_dir.is_dir() else None)
+    except Exception:
+        pass
+    return None, None
 
 
 def _ensure_binary() -> Path:
@@ -96,9 +108,11 @@ def main() -> int:
         print(f"proofvouch bootstrap failed: {exc}", file=sys.stderr)
         return 2
     env = dict(os.environ)
-    bundled_z3 = _discover_bundled_z3()
+    bundled_z3, z3_lib_dir = _discover_bundled_z3()
     if bundled_z3:
         env["PROOFVOUCH_Z3_BIN"] = bundled_z3
+        if z3_lib_dir and os.name == "nt":
+            env["PATH"] = f"{z3_lib_dir}{os.pathsep}{env.get('PATH', '')}"
     res = subprocess.run([str(binary), *sys.argv[1:]], env=env, check=False)
     return res.returncode
 

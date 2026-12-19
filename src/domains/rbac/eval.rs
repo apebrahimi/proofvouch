@@ -229,6 +229,7 @@ struct RbacFiniteDomains {
     resources: Vec<String>,
     verbs: Vec<String>,
     resource_names: Vec<String>,
+    non_resource_urls: Vec<String>,
 }
 
 impl RbacFiniteDomains {
@@ -308,6 +309,11 @@ impl RbacFiniteDomains {
         resource_names.insert("".to_string());
         resource_names.insert("any-target-object".to_string());
 
+        let mut non_resource_urls = BTreeSet::new();
+        for u in ["/healthz", "/metrics", "/any-non-resource-url"] {
+            non_resource_urls.insert(u.to_string());
+        }
+
         for r in &snap.roles {
             if let Some(ns) = &r.namespace {
                 namespaces.insert(ns.clone());
@@ -332,6 +338,16 @@ impl RbacFiniteDomains {
                 }
                 for rn in &rule.resource_names {
                     resource_names.insert(rn.clone());
+                }
+                for nurl in &rule.non_resource_urls {
+                    if nurl != "*" {
+                        if nurl.ends_with('*') {
+                            let pfx = nurl.trim_end_matches('*');
+                            non_resource_urls.insert(format!("{pfx}probe"));
+                        } else {
+                            non_resource_urls.insert(nurl.clone());
+                        }
+                    }
                 }
             }
         }
@@ -374,10 +390,12 @@ impl RbacFiniteDomains {
             resources: resources.into_iter().collect(),
             verbs: verbs.into_iter().collect(),
             resource_names: resource_names.into_iter().collect(),
+            non_resource_urls: non_resource_urls.into_iter().collect(),
         }
     }
 
     fn declare_request_vars(&self, ob: &mut SmtObligation) {
+        ob.declare_const("req__is_non_resource", SmtSort::Bool);
         for (name, len) in [
             ("req__principal", self.principals.len()),
             ("req__namespace", self.namespaces.len()),
@@ -385,6 +403,7 @@ impl RbacFiniteDomains {
             ("req__resource", self.resources.len()),
             ("req__verb", self.verbs.len()),
             ("req__resource_name", self.resource_names.len()),
+            ("req__non_resource_url", self.non_resource_urls.len()),
         ] {
             ob.declare_const(name, SmtSort::Int);
             ob.assert(SmtExpr::Ge(
@@ -402,6 +421,7 @@ impl RbacFiniteDomains {
     fn lower_snapshot_allow(&self, snap: &RbacSnapshot, complete_snapshot: bool) -> SmtExpr {
         let resolved_roles = resolve_effective_roles(snap, complete_snapshot);
         let mut binding_disj = Vec::new();
+        let is_non_res = SmtExpr::var("req__is_non_resource");
 
         for b in &snap.bindings {
             if b.is_cluster_binding && b.role_kind == "Role" {
@@ -410,7 +430,10 @@ impl RbacFiniteDomains {
             let ns_cond = if b.is_cluster_binding {
                 SmtExpr::BoolLit(true)
             } else if let Some(bns) = &b.namespace {
-                self.eq_one("req__namespace", &self.namespaces, bns)
+                SmtExpr::and(vec![
+                    SmtExpr::not(is_non_res.clone()),
+                    self.eq_one("req__namespace", &self.namespaces, bns),
+                ])
             } else {
                 SmtExpr::BoolLit(false)
             };
@@ -432,12 +455,17 @@ impl RbacFiniteDomains {
 
             let rules_cond = if let Some(role) = matching_role {
                 let mut r_disj = Vec::new();
+                let allow_non_res = b.is_cluster_binding && role.is_cluster_role;
                 for rule in &role.rules {
-                    r_disj.push(self.lower_policy_rule(rule));
+                    r_disj.push(self.lower_policy_rule(rule, allow_non_res));
                 }
                 SmtExpr::or(r_disj)
             } else if b.role_kind == "ClusterRole" && b.role_name == "cluster-admin" {
-                SmtExpr::BoolLit(true)
+                if b.is_cluster_binding {
+                    SmtExpr::BoolLit(true)
+                } else {
+                    SmtExpr::not(is_non_res.clone())
+                }
             } else {
                 SmtExpr::BoolLit(false)
             };
@@ -469,7 +497,7 @@ impl RbacFiniteDomains {
         SmtExpr::or(matching_p_indices)
     }
 
-    fn lower_policy_rule(&self, rule: &PolicyRule) -> SmtExpr {
+    fn lower_policy_rule(&self, rule: &PolicyRule, allow_non_resource: bool) -> SmtExpr {
         let verb_match = SmtExpr::or(
             self.verbs
                 .iter()
@@ -525,7 +553,37 @@ impl RbacFiniteDomains {
             SmtExpr::and(vec![not_nameless_verb, matched_names])
         };
 
-        SmtExpr::and(vec![verb_match, group_match, res_match, rname_match])
+        let res_branch = SmtExpr::and(vec![
+            SmtExpr::not(SmtExpr::var("req__is_non_resource")),
+            verb_match.clone(),
+            group_match,
+            res_match,
+            rname_match,
+        ]);
+
+        if allow_non_resource && !rule.non_resource_urls.is_empty() {
+            let url_match = SmtExpr::or(
+                self.non_resource_urls
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, u)| k8s_non_resource_url_matches(rule, u))
+                    .map(|(i, _)| {
+                        SmtExpr::eq(
+                            SmtExpr::var("req__non_resource_url"),
+                            SmtExpr::IntLit(i as i128),
+                        )
+                    })
+                    .collect(),
+            );
+            let non_res_branch = SmtExpr::and(vec![
+                SmtExpr::var("req__is_non_resource"),
+                verb_match,
+                url_match,
+            ]);
+            SmtExpr::or(vec![res_branch, non_res_branch])
+        } else {
+            res_branch
+        }
     }
 
     fn eq_one(&self, var: &str, domain: &[String], val: &str) -> SmtExpr {
@@ -569,6 +627,16 @@ impl RbacFiniteDomains {
         };
         if let Some(v) = lookup("req__principal", &self.principals) {
             out.insert("subject".to_string(), serde_json::json!(v));
+        }
+        let is_non_res = matches!(model.get("req__is_non_resource"), Some(SmtVal::Bool(true)));
+        if is_non_res {
+            if let Some(u) = lookup("req__non_resource_url", &self.non_resource_urls) {
+                out.insert("nonResourceURL".to_string(), serde_json::json!(u));
+            }
+            if let Some(v) = lookup("req__verb", &self.verbs) {
+                out.insert("verb".to_string(), serde_json::json!(v));
+            }
+            return out;
         }
         if let Some(v) = lookup("req__namespace", &self.namespaces) {
             out.insert("namespace".to_string(), serde_json::json!(v));
@@ -885,6 +953,7 @@ pub fn verify_rbac_snapshot(
         dom.declare_request_vars(&mut ob);
 
         let mut conds = vec![
+            SmtExpr::not(SmtExpr::var("req__is_non_resource")),
             eff_allow.clone(),
             dom.non_privileged_system_caller_expr(),
             dom.eq_any("req__api_group", &dom.api_groups, spec.groups),
@@ -964,8 +1033,30 @@ pub fn verify_rbac_diff(
     let mut findings = base.findings;
     let mut obligations = base.obligations;
 
-    if old_snap.has_unrendered_template
-        || new_snap.has_unrendered_template
+    for old_f in &old_snap.parse_findings {
+        if !cfg.is_rule_ignored(&old_f.id) && !findings.iter().any(|f| f.id == old_f.id) {
+            findings.push(old_f.clone());
+        }
+    }
+    if old_snap.has_unrendered_template {
+        obligations.push(ObligationReport {
+            id: "k8s_baseline_template_check".to_string(),
+            domain: DomainKind::Rbac,
+            target: format!("{file_label}@old"),
+            property: "rendered_rbac_manifest".to_string(),
+            outcome: ObligationOutcome::OutOfFragment,
+            solver_ms: 0.0,
+            smt2_sha256: None,
+            witness: None,
+        });
+        return VerificationEnvelope::from_parts(findings, obligations);
+    }
+
+    if new_snap.has_unrendered_template
+        || old_snap
+            .parse_findings
+            .iter()
+            .any(|f| f.id.ends_with("_PARSE_ERROR"))
         || !new_snap.has_rbac_docs
     {
         return VerificationEnvelope::from_parts(findings, obligations);

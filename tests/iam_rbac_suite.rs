@@ -98,4 +98,27 @@ rules:
         "{:?}",
         rbac_diff_ok.findings
     );
+
+    // 4. RBAC diff widening on `nonResourceURLs` (`/healthz` -> `*`) caught as K8S_PRIVILEGE_WIDENING!
+    let nru_old = r#"
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata: { name: health-probe }
+rules:
+  - nonResourceURLs: ["/healthz"]
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata: { name: health-probe-bind }
+subjects: [{ kind: User, name: probe-client }]
+roleRef: { apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: health-probe }
+"#;
+    let nru_new = nru_old.replace("[\"/healthz\"]", "[\"*\"]");
+    let nru_diff = verify_rbac_diff_strs("health.yaml", nru_old, &nru_new, &pool, &cfg);
+    assert_eq!(nru_diff.status, ProofStatus::Counterexample);
+    assert!(nru_diff
+        .findings
+        .iter()
+        .any(|f| f.id == "K8S_PRIVILEGE_WIDENING"));
 }

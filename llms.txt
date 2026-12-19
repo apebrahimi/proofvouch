@@ -8,7 +8,7 @@
 - [Architecture](https://github.com/apebrahimi/proofvouch/blob/main/docs/ARCHITECTURE.md): 3-tier SHA-256 Z3 5.5.0 wheel bootstrap, persistent z3 -in -smt2 worker pool, Zelkova-style DFA minterm partitioner, and pure-Rust domain frontends
 - [Fragments](https://github.com/apebrahimi/proofvouch/blob/main/docs/FRAGMENTS.md): Exact decidable SMT fragments (QF_LIA, QF_UF, QF_BV) and fail-closed OUT_OF_FRAGMENT boundaries
 - [Security Model](https://github.com/apebrahimi/proofvouch/blob/main/docs/SECURITY-MODEL.md): Threat model, fail-closed exit 2 invariant, in-process witness validation, and prompt-injection sanitization
-- [Benchmarks](https://github.com/apebrahimi/proofvouch/blob/main/docs/BENCHMARKS.md): Reproducible 80-case F1 (100.0%), 5/5 fault injection, 2.84 ms hook passthrough, 1.55 ms persistent Z3 solve, and 9.5x DFA minterm speedup
+- [Benchmarks](https://github.com/apebrahimi/proofvouch/blob/main/docs/BENCHMARKS.md): Reproducible 80-case F1 (100.0%), 5/5 fault injection, 2.61 ms hook passthrough, 1.52 ms persistent Z3 solve, and 10.0x DFA minterm speedup
 
 ## Machine-Readable Artifacts
 

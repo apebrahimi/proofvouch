@@ -8,7 +8,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::config::VerifyConfig;
-use crate::domains::contracts::{detect_code_lang, verify_contracts_str, verify_equiv_strs};
+use crate::domains::contracts::{
+    detect_code_lang, verify_contracts_str, verify_equiv_strs_with_mode,
+};
 use crate::domains::iam::{verify_iam_diff_strs, verify_iam_str};
 use crate::domains::rbac::{verify_rbac_diff_strs, verify_rbac_str};
 use crate::domains::rls::{verify_sql_diff_strs, verify_sql_path, verify_sql_str};
@@ -56,7 +58,13 @@ pub fn classify_target(filename: &str, content: &str) -> RouteTarget {
             || up.contains("CREATE MATERIALIZED VIEW")
             || up.contains("CREATE FUNCTION")
             || up.contains("CREATE OR REPLACE FUNCTION")
+            || up.contains("GRANT ")
+            || up.contains("REVOKE ")
             || up.contains("DO ")
+            || up.contains("DO\n")
+            || up.contains("DO\r")
+            || up.contains("DO\t")
+            || up.contains("DO$")
         {
             return RouteTarget::RlsSql;
         }
@@ -68,8 +76,10 @@ pub fn classify_target(filename: &str, content: &str) -> RouteTarget {
             || content.contains("\"identity_policies\"")
             || content.contains("\"resource_policy\"")
             || content.contains("\"permissions_boundary\"")
+            || content.contains("\"session_policy\"")
             || content.contains("\"scp_policies\"")
             || content.contains("\"rcp_policies\"")
+            || content.contains("\"vpce_policy\"")
         {
             return RouteTarget::IamJson;
         }
@@ -119,7 +129,12 @@ pub fn verify_inline_auto(
     baseline_opt: Option<&str>,
     cfg: &VerifyConfig,
 ) -> VerificationEnvelope {
-    let route = classify_target(file_label, content);
+    let mut route = classify_target(file_label, content);
+    if route == RouteTarget::Unsupported {
+        if let Some(base) = baseline_opt {
+            route = classify_target(file_label, base);
+        }
+    }
     if route == RouteTarget::Unsupported {
         return VerificationEnvelope::passthrough(
             "No verifiable contract or policy targets in file.",
@@ -152,8 +167,15 @@ pub fn verify_routed_with_pool(
     match (route, baseline_opt) {
         (RouteTarget::Contracts(lang, is_tsx), Some(old_src)) => {
             let mut c_env = verify_contracts_str(file_label, content, lang, is_tsx, pool, cfg);
-            let eq_env =
-                verify_equiv_strs(file_label, old_src, content, lang, is_tsx, None, pool, cfg);
+            let eq_env = verify_equiv_strs_with_mode(
+                file_label, old_src, content, lang, is_tsx, None, false, pool, cfg,
+            );
+            if c_env.status == ProofStatus::Passthrough && eq_env.status == ProofStatus::Passthrough
+            {
+                return VerificationEnvelope::passthrough(
+                    "No verifiable contract or pure equivalence obligations found in source file.",
+                );
+            }
             c_env.findings.extend(eq_env.findings);
             c_env.obligations.extend(eq_env.obligations);
             VerificationEnvelope::from_parts(c_env.findings, c_env.obligations)
@@ -256,7 +278,17 @@ pub fn verify_workspace_or_path(
             continue;
         };
         let label = fpath.display().to_string();
-        let route = classify_target(&label, &content);
+        let baseline = if diff_only {
+            git_head_content_for_file(&fpath)
+        } else {
+            None
+        };
+        let mut route = classify_target(&label, &content);
+        if route == RouteTarget::Unsupported {
+            if let Some(base) = baseline.as_deref() {
+                route = classify_target(&label, base);
+            }
+        }
         if route == RouteTarget::Unsupported {
             continue;
         }
@@ -268,11 +300,6 @@ pub fn verify_workspace_or_path(
                 continue;
             }
         }
-        let baseline = if diff_only {
-            git_head_content_for_file(&fpath)
-        } else {
-            None
-        };
         work_items.push((fpath, route, content, baseline));
     }
 
@@ -413,7 +440,7 @@ fn collect_git_changed_files(dir: &Path) -> Result<Vec<PathBuf>, String> {
         .collect())
 }
 
-fn git_head_content_for_file(file_path: &Path) -> Option<String> {
+pub fn git_head_content_for_file(file_path: &Path) -> Option<String> {
     let parent = file_path.parent().unwrap_or_else(|| Path::new("."));
     let top_out = Command::new("git")
         .args(["rev-parse", "--show-toplevel"])

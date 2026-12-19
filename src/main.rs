@@ -63,6 +63,7 @@ fn run_cli(args: &[String]) -> i32 {
 
     let mut out_fmt = OutputFormat::Text;
     let mut diff_only = false;
+    let mut install_solver = false;
     let mut hook_format = HookFormat::Claude;
     let mut target_fn: Option<String> = None;
     let mut baseline_path: Option<PathBuf> = None;
@@ -75,6 +76,7 @@ fn run_cli(args: &[String]) -> i32 {
             "--sarif" => out_fmt = OutputFormat::Sarif,
             "--diff" => diff_only = true,
             "--offline" => cfg.offline = true,
+            "--install-solver" => install_solver = true,
             "--cross-check" => cfg.cross_check = true,
             "--hook-mode" => cfg.hook_mode = true,
             "--model-time-as-int" => cfg.model_time_as_int = true,
@@ -182,56 +184,34 @@ fn run_cli(args: &[String]) -> i32 {
             }
             rc
         }
-        "doctor" => run_doctor(&cfg, out_fmt),
+        "doctor" => {
+            if install_solver {
+                return run_solver_install(&cfg, out_fmt);
+            }
+            run_doctor(&cfg, out_fmt)
+        }
         "solver" => {
             let action = positionals.first().map(String::as_str).unwrap_or("status");
             match action {
                 "status" => run_doctor(&cfg, out_fmt),
-                "install" => {
-                    if cfg.offline {
-                        eprintln!("[proofvouch] ERROR: cannot run `solver install` with --offline");
-                        return 2;
-                    }
-                    let spec = match current_wheel_spec() {
-                        Ok(s) => s,
-                        Err(e) => {
-                            eprintln!("[proofvouch] ERROR: {e}");
-                            return 2;
-                        }
-                    };
-                    match install_pinned_wheel(&cfg, spec) {
-                        Ok(res) => {
-                            if out_fmt == OutputFormat::Json {
-                                println!(
-                                    "{}",
-                                    serde_json::to_string_pretty(&json!({
-                                        "status": "installed",
-                                        "binary_path": res.binary_path,
-                                        "version": res.version,
-                                        "tier": res.tier
-                                    }))
-                                    .unwrap_or_default()
-                                );
-                            } else {
-                                println!(
-                                    "[proofvouch] Bootstrapped SHA-256 verified Z3 {} at {}",
-                                    res.version,
-                                    res.binary_path.display()
-                                );
-                            }
-                            0
-                        }
-                        Err(e) => {
-                            eprintln!("[proofvouch] ERROR: {e}");
-                            2
-                        }
-                    }
-                }
+                "install" => run_solver_install(&cfg, out_fmt),
                 other => {
                     eprintln!("[proofvouch] ERROR: unknown solver subcommand '{other}' (expected status|install)");
                     2
                 }
             }
+        }
+        "emit-smt2" => {
+            if positionals.len() < 2 && cfg.emit_smt2_dir.is_none() {
+                eprintln!("Usage: proofvouch emit-smt2 <path> <out_dir>");
+                return 2;
+            }
+            let target = resolve_rel(&cfg.cwd, &positionals[0]);
+            if positionals.len() >= 2 {
+                cfg.emit_smt2_dir = Some(resolve_rel(&cfg.cwd, &positionals[1]));
+            }
+            let env = verify_workspace_or_path(&target, diff_only, &cfg);
+            emit_and_exit(&env, out_fmt, &cfg)
         }
         "verify" | "scan" | "check" => {
             let target = positionals
@@ -430,6 +410,47 @@ fn run_verify_equiv_files(
     verify_equiv_strs(
         &label, &old_src, &new_src, lang, is_tsx, target_fn, &pool, cfg,
     )
+}
+
+fn run_solver_install(cfg: &VerifyConfig, out_fmt: OutputFormat) -> i32 {
+    if cfg.offline {
+        eprintln!("[proofvouch] ERROR: cannot install Z3 wheel while --offline is active");
+        return 2;
+    }
+    let spec = match current_wheel_spec() {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("[proofvouch] ERROR: {e}");
+            return 2;
+        }
+    };
+    match install_pinned_wheel(cfg, spec) {
+        Ok(res) => {
+            if out_fmt == OutputFormat::Json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "status": "installed",
+                        "binary_path": res.binary_path,
+                        "version": res.version,
+                        "tier": res.tier
+                    }))
+                    .unwrap_or_default()
+                );
+            } else {
+                println!(
+                    "[proofvouch] Bootstrapped SHA-256 verified Z3 {} at {}",
+                    res.version,
+                    res.binary_path.display()
+                );
+            }
+            0
+        }
+        Err(e) => {
+            eprintln!("[proofvouch] ERROR: {e}");
+            2
+        }
+    }
 }
 
 fn run_doctor(cfg: &VerifyConfig, out_fmt: OutputFormat) -> i32 {

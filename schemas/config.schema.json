@@ -53,7 +53,7 @@
     "model_time_as_int": {
       "type": "boolean",
       "default": false,
-      "description": "Model PostgreSQL now()/CURRENT_TIMESTAMP as symbolic epoch integers rather than flagging RLS_VOLATILE_CALL."
+      "description": "Model PostgreSQL now()/CURRENT_TIMESTAMP/CURRENT_DATE as symbolic epoch integers rather than flagging RLS_TEMPORAL_PREDICATE."
     },
     "complete_snapshot": {
       "type": "boolean",

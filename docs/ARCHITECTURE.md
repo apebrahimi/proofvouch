@@ -7,7 +7,7 @@
 When invoked from an editor `PreToolUse` / `PostToolUse` hook (`proofvouch hook --hook-mode`), latency on unrelated edits dominates user experience. `proofvouch` classifies incoming paths and tool names before touching `z3`:
 
 1. Read-only tool invocations (`Read`, `Grep`, `Glob`, `Bash`) return `allow` in under `1 ms`.
-2. Unsupported file extensions return `passthrough` immediately (`2.84 ms` P50 cold spawn).
+2. Unsupported file extensions return `passthrough` immediately (`2.61 ms` P50 cold spawn).
 3. `.ts`, `.js`, and `.py` files without `@requires`, `@ensures`, or `@invariant` annotations (outside `verify-equiv`), `.json` files without IAM `Statement`/`identity_policies` keys, and `.yaml` files without `rbac.authorization.k8s.io` resources return `passthrough` without spawning `z3`.
 4. Under `--diff`, `proofvouch` queries `git diff --name-only HEAD` and `git show HEAD:<path>` to run both invariant checks on new files and privilege-widening equivalence proofs (`Old => New`) on modified SQL RLS, IAM, and Kubernetes RBAC files.
 
@@ -17,23 +17,23 @@ Linking `z3.sys` via C++ FFI inflates compile times, breaks cross-compilation ac
 
 ### 3-Tier Z3 Resolution (`src/solver/bootstrap.rs`)
 
-1. **Explicit path**: `--z3-bin` or `PROOFVOUCH_Z3_PATH`.
+1. **Explicit path**: `--z3-bin` or `PROOFVOUCH_Z3_BIN` (alias `PROOFVOUCH_Z3_PATH`).
 2. **System `PATH`**: probes `z3 --version` and requires `>= 4.12`.
-3. **Pinned Wheel Bootstrap**: if `offline = false`, streams the platform-specific `z3-solver==5.5.0.0` wheel from `files.pythonhosted.org`, verifies the 64-character outer `.whl` SHA-256 against compiled-in constants, extracts `bin/z3` (plus `z3/lib/*.dll` runtime libraries on Windows `x86_64`), verifies the 64-character inner binary SHA-256, and atomically renames into the user cache directory. Any checksum mismatch deletes the staging directory and exits `2`.
+3. **Pinned Wheel Bootstrap**: if `offline = false`, streams the platform-specific `z3-solver==5.5.0.0` wheel from GitHub Releases (`Z3Prover/z3`, falling back to PyPI CDN `files.pythonhosted.org`), verifies the 64-character outer `.whl` SHA-256 against compiled-in constants, extracts `bin/z3` (plus `z3/lib/*.dll` runtime libraries on Windows `x86_64`), verifies the 64-character inner binary SHA-256, and atomically renames into the user cache directory. Any checksum mismatch aborts before atomic placement and exits `2`.
 
 ### Persistent `z3 -in -smt2` Worker Pool (`src/solver/mod.rs`)
 
-- **Post-`(reset)` Option Re-Assertion**: `(reset)` clears global Z3 parameters. Before every obligation, the worker explicitly emits `(reset)`, `(set-option :produce-models true)`, `(set-option :produce-unsat-cores true)`, `(set-option :timeout <ms>)`, and `(set-option :rlimit <N>)`.
-- **Two-Phase Minimal Witness Synthesis**: when `(check-sat)` returns `sat`, `proofvouch` optionally runs a time-bounded `(minimize (+ |v1| ...))` pass so integer counterexamples prefer small human-readable witnesses (`-1`, `0`, `1`, `2`) over arbitrary machine constants, falling back cleanly to the Phase-1 model if `Optimize` times out.
+- **Post-`(reset)` Option Re-Assertion**: `(reset)` preserves sticky Z3 resource parameters across incremental sessions unless explicitly re-set. Before every obligation, the worker emits `(reset)`, `(set-option :timeout <ms>)`, `(set-option :rlimit <N>)`, `(set-option :produce-models true)`, and `(set-option :produce-unsat-cores false)`.
+- **Two-Phase Minimal Witness Synthesis**: when `(check-sat)` returns `sat`, `proofvouch` optionally runs a time-bounded `(minimize ...)` pass so integer counterexamples prefer small human-readable witnesses (`-1`, `0`, `1`, `2`) over arbitrary machine constants, falling back cleanly to the Phase-1 model if `Optimize` times out.
 - **Sentinel Framing and Watchdog Respawn**: every query ends with `(echo "__PV_END_<nonce>__")`. A dedicated reader thread streams stdout lines over an `mpsc` channel with `recv_timeout(timeout + grace)`. If a worker hangs or receives `SIGKILL`, the supervisor kills the child, respawns a clean `z3 -in -smt2` worker, and leaves the pool healthy for subsequent obligations.
-- **Optional `cvc5` Cross-Check**: passing `--cross-check` runs every generated `.smt2` script through `cvc5 --lang smt2 --produce-models` and fails closed (`SOLVER_CROSS_CHECK_DIVERGENCE`) if `z3` and `cvc5` disagree on `sat` vs `unsat`.
+- **Optional `cvc5` Cross-Check**: passing `--cross-check` runs every `UNSAT` standalone `.smt2` proof script through `cvc5 --lang smt2` and fails closed (`SOLVER_CROSS_CHECK_FAILED`) if `z3` and `cvc5` disagree.
 
 ### Zelkova-Style DFA Minterm Partitioner (`src/solver/dfa.rs`)
 
 Passing wildcard strings (`s3:Get*`, `arn:aws:s3:::corp-*/*`, SQL `LIKE 'tenant\_%'`) directly to Z3's `QF_SLIA` string/regex theory triggers `100+ ms` regular-expression unfolding stalls. `proofvouch` compiles glob and `LIKE` patterns inside a single universe into pure-Rust deterministic finite automata via `regex-automata`:
 
 - Partitions `[0x00..=0x7F]` + non-ASCII into minimal disjoint byte-equivalence classes (minterms).
-- Models strings as bounded minterm-ID sequences in `QF_LIA` (`9.5x` faster on benchmark multi-wildcard IAM obligations: `14.44 ms` vs `136.69 ms`).
+- Models strings as bounded minterm-ID sequences in `QF_LIA` (`10.0x` faster on benchmark multi-wildcard IAM obligations: `13.53 ms` vs `134.90 ms`).
 - Encodes IAM `ForAllValues` and `ForAnyValue` set operators as finite Minterm Boolean Vectors (`has_elem_0 .. has_elem_K`) over the exact DFA product-state partition so vacuous empty-set `ForAllValues` bypasses and multi-element intersections are exact.
 - Splits AWS ARNs on the first 5 colons into 6 independent DFA universes (`partition`, `service`, `region`, `account`, `resource_type_prefix`, `resource_rest`) so `*` matches across `/` inside the 6th segment while preserving exact account and service boundaries.
 

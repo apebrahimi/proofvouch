@@ -4,7 +4,10 @@ use std::path::Path;
 use serde_json::{json, Value};
 
 use crate::config::VerifyConfig;
-use crate::domains::{classify_target, has_supported_extension, verify_inline_auto, RouteTarget};
+use crate::domains::{
+    classify_target, git_head_content_for_file, has_supported_extension, verify_inline_auto,
+    RouteTarget,
+};
 use crate::output::text::render_hook_reason;
 use crate::output::{sanitize_untrusted, ProofStatus, VerificationEnvelope};
 
@@ -120,7 +123,10 @@ pub fn evaluate_hook_stdin(
 
     let (baseline_opt, candidate_content) = if is_post {
         match disk_content {
-            Some(c) => (None, c),
+            Some(c) => {
+                let head_base = git_head_content_for_file(file_path).filter(|b| b != &c);
+                (head_base, c)
+            }
             None => return emit_hook_allow(format),
         }
     } else if let Some(new_full) = tool_input
@@ -140,8 +146,17 @@ pub fn evaluate_hook_stdin(
             .or_else(|| tool_input.get("Replacement"))
             .and_then(Value::as_str),
     ) {
+        let replace_all = tool_input
+            .get("replace_all")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+            || tool_input.get("Target").is_some();
         let updated = if base.contains(old_s) {
-            base.replacen(old_s, new_s, 1)
+            if replace_all {
+                base.replace(old_s, new_s)
+            } else {
+                base.replacen(old_s, new_s, 1)
+            }
         } else {
             base.to_string()
         };
@@ -163,8 +178,17 @@ pub fn evaluate_hook_stdin(
                     .or_else(|| ed.get("Replacement"))
                     .and_then(Value::as_str),
             ) {
+                let replace_all = ed
+                    .get("replace_all")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+                    || ed.get("Target").is_some();
                 if cur.contains(o) {
-                    cur = cur.replacen(o, n, 1);
+                    cur = if replace_all {
+                        cur.replace(o, n)
+                    } else {
+                        cur.replacen(o, n, 1)
+                    };
                 }
             }
         }
@@ -176,7 +200,12 @@ pub fn evaluate_hook_stdin(
     };
 
     // Fast lexical pre-filter before spawning Z3!
-    if classify_target(file_path_str, &candidate_content) == RouteTarget::Unsupported {
+    let cand_route = classify_target(file_path_str, &candidate_content);
+    let base_route = baseline_opt
+        .as_deref()
+        .map(|b| classify_target(file_path_str, b))
+        .unwrap_or(RouteTarget::Unsupported);
+    if cand_route == RouteTarget::Unsupported && base_route == RouteTarget::Unsupported {
         return emit_hook_allow(format);
     }
 
@@ -232,7 +261,14 @@ fn emit_hook_block(format: HookFormat, reason: &str) -> (i32, Option<String>, Op
             ),
             None,
         ),
-        HookFormat::Claude => (2, None, Some(reason.to_string())),
+        HookFormat::Claude => {
+            let safe_multiline = reason
+                .lines()
+                .map(|l| sanitize_untrusted(l, 600))
+                .collect::<Vec<_>>()
+                .join("\n");
+            (2, None, Some(safe_multiline))
+        }
     }
 }
 

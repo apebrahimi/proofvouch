@@ -240,26 +240,28 @@ impl SolverPool {
 
     pub fn solve(&self, ob: &SmtObligation, cfg: &VerifyConfig) -> SolveVerdict {
         let start = Instant::now();
-        let (standalone_smt2, smt2_sha256) = ob.render_standalone_smt2();
+        let (unsat_smt2, unsat_sha256) = ob.render_standalone_smt2(false);
 
-        if let Some(emit_dir) = &cfg.emit_smt2_dir {
-            if fs::create_dir_all(emit_dir).is_ok() {
-                let clean_id: String = ob
-                    .id
-                    .chars()
-                    .map(|c| {
-                        if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
-                            c
-                        } else {
-                            '_'
-                        }
-                    })
-                    .take(48)
-                    .collect();
-                let fname = format!("{}_{}.smt2", &smt2_sha256[..12], clean_id);
-                let _ = fs::write(emit_dir.join(fname), &standalone_smt2);
+        let write_emitted_smt2 = |script: &str, sha: &str| {
+            if let Some(emit_dir) = &cfg.emit_smt2_dir {
+                if fs::create_dir_all(emit_dir).is_ok() {
+                    let clean_id: String = ob
+                        .id
+                        .chars()
+                        .map(|c| {
+                            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                                c
+                            } else {
+                                '_'
+                            }
+                        })
+                        .take(48)
+                        .collect();
+                    let fname = format!("{}_{}.smt2", &sha[..12], clean_id);
+                    let _ = fs::write(emit_dir.join(fname), script);
+                }
             }
-        }
+        };
 
         let slot_idx = (self.rr.fetch_add(1, Ordering::Relaxed) as usize) % self.workers.len();
         let mut guard = match self.workers[slot_idx].lock() {
@@ -291,10 +293,11 @@ impl SolverPool {
                     // If watchdog timeout fired on a genuinely hung query, report Unknown/Timeout
                     // after reaping the wedged worker (leaving slot ready to respawn cleanly on next query).
                     if err_msg.contains("Watchdog") {
+                        write_emitted_smt2(&unsat_smt2, &unsat_sha256);
                         return SolveVerdict::Unknown {
                             reason: err_msg,
                             elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
-                            smt2_sha256,
+                            smt2_sha256: unsat_sha256,
                         };
                     }
                     // If child died mid-query (e.g. SIGKILL), respawn once and retry cleanly.
@@ -325,8 +328,9 @@ impl SolverPool {
 
         match phase1 {
             PhaseOutcome::Unsat => {
+                write_emitted_smt2(&unsat_smt2, &unsat_sha256);
                 if cfg.cross_check {
-                    if let Err(cc_err) = cross_check_cvc5(&standalone_smt2, cfg) {
+                    if let Err(cc_err) = cross_check_cvc5(&unsat_smt2, cfg) {
                         return SolveVerdict::Error {
                             code: "SOLVER_CROSS_CHECK_FAILED",
                             message: cc_err,
@@ -335,15 +339,20 @@ impl SolverPool {
                 }
                 SolveVerdict::Unsat {
                     elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
-                    smt2_sha256,
+                    smt2_sha256: unsat_sha256,
                 }
             }
-            PhaseOutcome::Unknown(reason) => SolveVerdict::Unknown {
-                reason,
-                elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
-                smt2_sha256,
-            },
+            PhaseOutcome::Unknown(reason) => {
+                write_emitted_smt2(&unsat_smt2, &unsat_sha256);
+                SolveVerdict::Unknown {
+                    reason,
+                    elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
+                    smt2_sha256: unsat_sha256,
+                }
+            }
             PhaseOutcome::Sat(phase1_model) => {
+                let (sat_smt2, sat_sha256) = ob.render_standalone_smt2(true);
+                write_emitted_smt2(&sat_smt2, &sat_sha256);
                 let mut final_model = phase1_model;
                 let mut optimized = false;
 
@@ -385,7 +394,7 @@ impl SolverPool {
                     model: final_model,
                     optimized,
                     elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
-                    smt2_sha256,
+                    smt2_sha256: sat_sha256,
                 }
             }
         }

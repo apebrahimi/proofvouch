@@ -294,6 +294,8 @@ pub struct IamDfaArenas {
     /// 6-segment ARN condition partition (`ArnEquals`/`ArnLike`)
     pub cond_arn_specs: Vec<(String, bool)>,
     pub cond_arn_part: SixSegmentArnPartition,
+    /// Canonical untrusted external account ID guaranteed not to collide with trusted accounts in bundle
+    pub untrusted_external_principal: String,
 }
 
 impl IamDfaArenas {
@@ -303,6 +305,35 @@ impl IamDfaArenas {
         let mut principal_specs = Vec::new();
         let mut cond_str_specs = Vec::new();
         let mut cond_arn_specs: Vec<(String, bool)> = Vec::new();
+
+        // Pick an external probe account ID not explicitly trusted anywhere in `bundles`
+        let mut mentioned_accounts = BTreeSet::new();
+        for b in bundles {
+            mentioned_accounts.insert(b.principal_account.clone());
+            mentioned_accounts.insert(b.resource_account.clone());
+            for doc in all_docs_in_bundle(b) {
+                for st in &doc.statements {
+                    for pclause in [&st.principals, &st.not_principals] {
+                        if let Some(crate::domains::iam::model::PrincipalClause::List(plist)) =
+                            pclause
+                        {
+                            for p in plist {
+                                for cand in ["999988887777", "000099998888", "888877776666"] {
+                                    if p.contains(cand) {
+                                        mentioned_accounts.insert(cand.to_string());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let untrusted_acct = ["999988887777", "000099998888", "888877776666"]
+            .into_iter()
+            .find(|c| !mentioned_accounts.contains(*c))
+            .unwrap_or("000099998888");
+        let untrusted_external_principal = format!("arn:aws:iam::{untrusted_acct}:user/external");
 
         // Seed canonical probe actions, resources, principals, and string tokens
         for a in [
@@ -322,36 +353,67 @@ impl IamDfaArenas {
                 },
             );
         }
-        for r in [
-            "arn:aws:iam::111122223333:user/admin",
-            "arn:aws:iam::111122223333:role/AdminRole",
-            "arn:aws:s3:::prod-bucket/secret.txt",
-        ] {
-            push_unique(
-                &mut resource_specs,
-                PatternSpec::Exact {
-                    value: r.to_string(),
-                    case_insensitive: false,
-                },
-            );
-            push_unique_arn(&mut cond_arn_specs, (r.to_string(), false));
-        }
+        let mut seed_accts = BTreeSet::new();
+        seed_accts.insert("111122223333".to_string());
         for b in bundles {
-            for p_seed in [
-                "anonymous".to_string(),
-                format!("arn:aws:iam::{}:user/alice", b.principal_account),
-                format!("arn:aws:iam::{}:role/app-role", b.principal_account),
-                format!("arn:aws:iam::{}:root", b.principal_account),
-                "arn:aws:iam::999988887777:user/external".to_string(),
+            seed_accts.insert(b.principal_account.clone());
+            seed_accts.insert(b.resource_account.clone());
+        }
+        for acct in &seed_accts {
+            for r in [
+                format!("arn:aws:iam::{acct}:user/admin"),
+                format!("arn:aws:iam::{acct}:role/AdminRole"),
             ] {
                 push_unique(
-                    &mut principal_specs,
+                    &mut resource_specs,
                     PatternSpec::Exact {
-                        value: p_seed,
+                        value: r.clone(),
                         case_insensitive: false,
                     },
                 );
+                push_unique_arn(&mut cond_arn_specs, (r, false));
             }
+        }
+        push_unique(
+            &mut resource_specs,
+            PatternSpec::Exact {
+                value: "arn:aws:s3:::prod-bucket/secret.txt".to_string(),
+                case_insensitive: false,
+            },
+        );
+        push_unique_arn(
+            &mut cond_arn_specs,
+            ("arn:aws:s3:::prod-bucket/secret.txt".to_string(), false),
+        );
+
+        for b in bundles {
+            for acct in [&b.principal_account, &b.resource_account] {
+                for p_seed in [
+                    format!("arn:aws:iam::{acct}:user/alice"),
+                    format!("arn:aws:iam::{acct}:role/app-role"),
+                    format!("arn:aws:iam::{acct}:root"),
+                ] {
+                    push_unique(
+                        &mut principal_specs,
+                        PatternSpec::Exact {
+                            value: p_seed,
+                            case_insensitive: false,
+                        },
+                    );
+                }
+            }
+        }
+        for p_extra in [
+            "anonymous".to_string(),
+            untrusted_external_principal.clone(),
+        ] {
+            push_unique(
+                &mut principal_specs,
+                PatternSpec::Exact {
+                    value: p_extra,
+                    case_insensitive: false,
+                },
+            );
         }
         for s_seed in ["val_alpha", "val_beta", "o-111111", "o-999999"] {
             push_unique(
@@ -516,6 +578,7 @@ impl IamDfaArenas {
                 }
             })?,
             cond_arn_specs,
+            untrusted_external_principal,
         })
     }
 
@@ -638,6 +701,9 @@ impl<'a> IamRequestCtx<'a> {
         let v = format!("ctx__{kid}__str");
         if self.declared_single_str_keys.insert(kid.to_string()) {
             self.arenas.cond_str_part.declare_single_var(self.ob, &v);
+            if self.declared_set_str_keys.contains(kid) {
+                self.couple_single_and_set_str_key(kid);
+            }
         }
         (p, v)
     }
@@ -649,8 +715,27 @@ impl<'a> IamRequestCtx<'a> {
             self.arenas
                 .cond_str_part
                 .declare_multivalued_set(self.ob, &s, &p);
+            if self.declared_single_str_keys.contains(kid) {
+                self.couple_single_and_set_str_key(kid);
+            }
         }
         (p, s)
+    }
+
+    fn couple_single_and_set_str_key(&mut self, kid: &str) {
+        let p = format!("ctx__{kid}__present");
+        let cls_v = format!("ctx__{kid}__str__cls");
+        let set_v = format!("ctx__{kid}__set");
+        for c in &self.arenas.cond_str_part.classes {
+            let mb = format!("{set_v}__mb_{}", c.index);
+            self.ob.assert(SmtExpr::implies(
+                SmtExpr::and(vec![
+                    SmtExpr::var(&p),
+                    SmtExpr::eq(SmtExpr::var(&cls_v), SmtExpr::IntLit(c.index as i128)),
+                ]),
+                SmtExpr::var(&mb),
+            ));
+        }
     }
 
     fn ensure_arn_key(&mut self, kid: &str) -> (String, String) {

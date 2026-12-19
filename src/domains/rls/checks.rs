@@ -307,7 +307,7 @@ pub fn verify_rls_state(
             for tcol in &tenant_cols {
                 let col_not_null = table.columns.get(tcol).map(|m| m.not_null).unwrap_or(false);
                 if !col_not_null && !cfg.is_rule_ignored("RLS_NULL_BYPASS") {
-                    for cmd in [RlsCommand::Select, RlsCommand::Insert, RlsCommand::Delete] {
+                    for cmd in RlsCommand::ALL {
                         if !table_has_permissive_policy_for(state, table, cmd, "authenticated") {
                             continue;
                         }
@@ -329,7 +329,7 @@ pub fn verify_rls_state(
             }
 
             if !cfg.is_rule_ignored("RLS_TENANT_ISOLATION_BREACH") {
-                for cmd in [RlsCommand::Select, RlsCommand::Insert, RlsCommand::Delete] {
+                for cmd in RlsCommand::ALL {
                     if !table_has_permissive_policy_for(state, table, cmd, "authenticated") {
                         continue;
                     }
@@ -383,6 +383,11 @@ pub fn verify_rls_diff(
     let mut base_env = verify_rls_state(new_state, pool, cfg);
     let mut findings = base_env.findings;
     let mut obligations = base_env.obligations;
+    for old_rf in &old_state.replay_findings {
+        if !cfg.is_rule_ignored(&old_rf.id) && !findings.iter().any(|f| f.id == old_rf.id) {
+            findings.push(old_rf.clone());
+        }
+    }
 
     for (qname, new_tbl) in &new_state.tables {
         if is_system_schema(&new_tbl.schema) {
@@ -416,34 +421,57 @@ pub fn verify_rls_diff(
 
         // Compile joint StringArena across old + new policies
         let mut arena = StringArena::new();
-        let mut ok_arena = true;
+        let mut arena_err: Option<RlsLowerError> = None;
         for (st, tb) in [(old_state, old_tbl), (new_state, new_tbl)] {
             for pol in tb.policies.values() {
                 let mut vis = BTreeSet::new();
                 if let Some(u) = &pol.using_expr {
-                    if collect_patterns_from_expr(u, st, &mut arena, &mut vis).is_err() {
-                        ok_arena = false;
+                    if let Err(e) = collect_patterns_from_expr(u, st, &mut arena, &mut vis) {
+                        arena_err = Some(e);
                     }
                 }
                 if let Some(wc) = &pol.with_check_expr {
-                    if collect_patterns_from_expr(wc, st, &mut arena, &mut vis).is_err() {
-                        ok_arena = false;
+                    if let Err(e) = collect_patterns_from_expr(wc, st, &mut arena, &mut vis) {
+                        arena_err = Some(e);
                     }
                 }
             }
         }
-        if !ok_arena || arena.compile().is_err() {
+        if arena_err.is_none() {
+            if let Err(e) = arena.compile() {
+                arena_err = Some(e);
+            }
+        }
+        if let Some(err) = arena_err {
+            if !findings.iter().any(|f| f.id == err.code) {
+                record_lower_error(
+                    &err,
+                    qname,
+                    "diff_string_dfa_compile",
+                    &new_tbl.span,
+                    cfg,
+                    &mut findings,
+                    &mut obligations,
+                );
+            }
             continue;
         }
 
+        let diff_phases = [
+            (RlsCommand::Select, false, "SELECT"),
+            (RlsCommand::Insert, true, "INSERT"),
+            (RlsCommand::Update, false, "UPDATE_USING"),
+            (RlsCommand::Update, true, "UPDATE_CHECK"),
+            (RlsCommand::Delete, false, "DELETE"),
+        ];
+
         for role in ["anon", "authenticated"] {
-            for cmd in RlsCommand::ALL {
-                let use_wc = matches!(cmd, RlsCommand::Insert | RlsCommand::Update);
+            for (cmd, use_wc, phase_label) in diff_phases {
                 let ob_id = format!(
                     "rls_diff_{}_{}_{}",
                     qname.replace('.', "_"),
                     role,
-                    cmd.as_str()
+                    phase_label
                 );
                 let mut ob = SmtObligation::new(&ob_id);
                 let row = RowBinding {
@@ -452,25 +480,55 @@ pub fn verify_rls_diff(
                     row_prefix: "row".to_string(),
                 };
 
-                let eff_new_res = {
+                let (eff_new, new_cols, new_claims) = {
                     let mut ctx_new = RlsLoweringCtx::new(new_state, cfg, &arena, &mut ob, role);
-                    ctx_new.effective_table_rls(new_tbl, cmd, use_wc, &row)
+                    match ctx_new.effective_table_rls(new_tbl, cmd, use_wc, &row) {
+                        Ok(e) => (e, ctx_new.declared_cols, ctx_new.declared_jwt_claims),
+                        Err(err) => {
+                            if !findings.iter().any(|f| f.id == err.code) {
+                                let sp = policy_span_for_cmd(new_tbl, cmd);
+                                record_lower_error(
+                                    &err,
+                                    qname,
+                                    "no_privilege_widening",
+                                    &sp,
+                                    cfg,
+                                    &mut findings,
+                                    &mut obligations,
+                                );
+                            }
+                            continue;
+                        }
+                    }
                 };
-                let Ok(eff_new) = eff_new_res else { continue };
 
-                // Evaluate old effective RLS over the SAME symbolic row & session variables!
+                // Evaluate old effective RLS over the SAME symbolic row, session, and shared `db_sub_` pool!
                 let mut ctx_old = RlsLoweringCtx::new(old_state, cfg, &arena, &mut ob, role);
-                ctx_old.skolem_counter = 100;
-                let Ok(eff_old) = ctx_old.effective_table_rls(old_tbl, cmd, use_wc, &row) else {
-                    continue;
+                ctx_old.declared_cols.extend(new_cols);
+                ctx_old.declared_jwt_claims.extend(new_claims);
+                let eff_old = match ctx_old.effective_table_rls(old_tbl, cmd, use_wc, &row) {
+                    Ok(e) => e,
+                    Err(err) => {
+                        if !findings.iter().any(|f| f.id == err.code) {
+                            let sp = policy_span_for_cmd(new_tbl, cmd);
+                            record_lower_error(
+                                &err,
+                                qname,
+                                "no_privilege_widening",
+                                &sp,
+                                cfg,
+                                &mut findings,
+                                &mut obligations,
+                            );
+                        }
+                        continue;
+                    }
                 };
 
                 if eff_new == SmtExpr::BoolLit(false) {
                     continue;
                 }
 
-                // Force skolem equivalence when comparing identical inner tables if needed:
-                // check SAT(eff_new && !eff_old) when skolem witness pools share rows where applicable.
                 ctx_old
                     .ob
                     .assert(SmtExpr::and(vec![eff_new, SmtExpr::not(eff_old)]));
@@ -894,7 +952,7 @@ fn assert_row_is_foreign_to_caller(
     let skolem_prefixes: BTreeSet<String> = ctx
         .declared_cols
         .keys()
-        .filter(|k| k.starts_with("sub_") || k.starts_with("insub_"))
+        .filter(|k| k.starts_with("db_sub_") || k.starts_with("sub_") || k.starts_with("insub_"))
         .filter_map(|k| k.split("__col__").next().map(String::from))
         .collect();
 

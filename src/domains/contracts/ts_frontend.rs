@@ -268,23 +268,24 @@ fn lower_ts_function_decl(
         });
     }
 
-    let params = match lower_formal_params(&func.params, type_aliases, file_label, source) {
-        Ok(p) => p,
-        Err(reason) => {
-            return Some(ParsedFunction {
-                name,
-                lang: ContractLang::TypeScript,
-                params: Vec::new(),
-                raw_contracts: contracts,
-                body: Err(reason),
-                has_division_or_mod: false,
-                has_guarded_branches: false,
-                span: fn_span,
-            });
-        }
-    };
-
     let mut flags = LowerFlags::default();
+    let params =
+        match lower_formal_params(&func.params, type_aliases, file_label, source, &mut flags) {
+            Ok(p) => p,
+            Err(reason) => {
+                return Some(ParsedFunction {
+                    name,
+                    lang: ContractLang::TypeScript,
+                    params: Vec::new(),
+                    raw_contracts: contracts,
+                    body: Err(reason),
+                    has_division_or_mod: false,
+                    has_guarded_branches: false,
+                    span: fn_span,
+                });
+            }
+        };
+
     let lowered_body =
         lower_ts_stmt_list(&body.statements, file_label, source, comments, &mut flags);
 
@@ -328,23 +329,24 @@ fn lower_ts_arrow_fn(
         };
     }
 
-    let params = match lower_formal_params(&arrow.params, type_aliases, file_label, source) {
-        Ok(p) => p,
-        Err(reason) => {
-            return ParsedFunction {
-                name: name.to_string(),
-                lang: ContractLang::TypeScript,
-                params: Vec::new(),
-                raw_contracts: contracts,
-                body: Err(reason),
-                has_division_or_mod: false,
-                has_guarded_branches: false,
-                span: fn_span,
-            };
-        }
-    };
-
     let mut flags = LowerFlags::default();
+    let params =
+        match lower_formal_params(&arrow.params, type_aliases, file_label, source, &mut flags) {
+            Ok(p) => p,
+            Err(reason) => {
+                return ParsedFunction {
+                    name: name.to_string(),
+                    lang: ContractLang::TypeScript,
+                    params: Vec::new(),
+                    raw_contracts: contracts,
+                    body: Err(reason),
+                    has_division_or_mod: false,
+                    has_guarded_branches: false,
+                    span: fn_span,
+                };
+            }
+        };
+
     let lowered_body = match &arrow.body {
         ArrowFunctionBody::FunctionBody(fb) => {
             lower_ts_stmt_list(&fb.statements, file_label, source, comments, &mut flags)
@@ -384,6 +386,7 @@ fn lower_formal_params(
     type_aliases: &BTreeMap<String, BTreeMap<String, ParamScalar>>,
     file_label: &str,
     source: &str,
+    flags: &mut LowerFlags,
 ) -> Result<Vec<FnParam>, UnsupportedFnReason> {
     if params.rest.is_some() {
         return Err(UnsupportedFnReason {
@@ -395,12 +398,29 @@ fn lower_formal_params(
     }
     let mut out = Vec::with_capacity(params.items.len());
     for item in &params.items {
-        let BindingPattern::BindingIdentifier(id) = &item.pattern else {
-            return Err(UnsupportedFnReason {
-                code: "CODE_UNSUPPORTED_CONSTRUCT",
-                message: "Destructured parameter patterns are outside v0.1 contract fragment; use named parameters or flat records".to_string(),
-                span: byte_to_span(file_label, source, item.span.start),
-            });
+        let (id, init_opt) = match &item.pattern {
+            BindingPattern::BindingIdentifier(id) => (id, item.initializer.as_deref()),
+            BindingPattern::AssignmentPattern(ap) => {
+                let BindingPattern::BindingIdentifier(id) = &ap.left else {
+                    return Err(UnsupportedFnReason {
+                        code: "CODE_UNSUPPORTED_CONSTRUCT",
+                        message: "Destructured parameter patterns are outside v0.1 contract fragment; use named parameters or flat records".to_string(),
+                        span: byte_to_span(file_label, source, item.span.start),
+                    });
+                };
+                (id, Some(&ap.right))
+            }
+            _ => {
+                return Err(UnsupportedFnReason {
+                    code: "CODE_UNSUPPORTED_CONSTRUCT",
+                    message: "Destructured parameter patterns are outside v0.1 contract fragment; use named parameters or flat records".to_string(),
+                    span: byte_to_span(file_label, source, item.span.start),
+                });
+            }
+        };
+        let default = match init_opt {
+            Some(init_expr) => Some(lower_ts_expr(init_expr, file_label, source, flags)?),
+            None => None,
         };
         let ty = match item.type_annotation.as_ref().map(|a| &a.type_annotation) {
             Some(TSType::TSBooleanKeyword(_)) => ParamType::Bool,
@@ -437,6 +457,7 @@ fn lower_formal_params(
         out.push(FnParam {
             name: id.name.to_string(),
             ty,
+            default,
         });
     }
     Ok(out)

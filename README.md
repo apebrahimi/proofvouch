@@ -103,13 +103,13 @@ proofvouch verify --diff --json
 
 ![proofvouch architecture](docs/assets/architecture.svg)
 
-1. **Sub-5ms Pre-Filter**: Non-target edits (Markdown, CSS, plain CRUD modules without `@requires`/`@ensures`, non-IAM JSON, non-RBAC YAML) exit `0` (`passthrough`) in **`2.84 ms` P50** without spawning `z3`.
+1. **Sub-5ms Pre-Filter**: Non-target edits (Markdown, CSS, plain CRUD modules without `@requires`/`@ensures`, non-IAM JSON, non-RBAC YAML) exit `0` (`passthrough`) in **`2.61 ms` P50** without spawning `z3`.
 2. **Pure-Rust Frontends**:
    - **TypeScript/JavaScript & Python (`oxc_parser` + `ruff_python_parser`)**: lowers pure functions, `if`/`else` chains, ternary expressions, early returns, and EBNF contract comments with exact JS `Math.trunc` + `i53` vs Python `//`/`%` floor division semantics.
    - **PostgreSQL RLS (`sqlparser` + custom PG lexer)**: tracks nested `/* ... */` comments, `$tag$...$tag$` dollar-quoting, `COPY ... FROM stdin`, Kleene 3-valued `(val, is_null)` logic, `PERMISSIVE` OR / `RESTRICTIVE` AND composition, and correlated `EXISTS`/`IN (SELECT ...)` subqueries under `SECURITY INVOKER` vs `SECURITY DEFINER`.
    - **6-Layer IAM JSON**: models explicit deny, SCPs, RCPs, permissions boundaries, session policies, same-account 3-way principal resolution (direct user/session vs role/`*` vs account-root delegation), negated missing-key conditions, `ForAllValues`/`ForAnyValue` Minterm Boolean Vectors, and 128-bit IPv4/IPv6 CIDR masks.
    - **Kubernetes RBAC YAML (`saphyr`)**: preserves 1-indexed `(line, column)` spans across multi-document YAML and matches `k8s.io/kubernetes/pkg/apis/rbac/v1/evaluation_helpers.go` (`pods/*` non-match, `*/<subresource>`, `resourceNames` ineffective on `create`/`deletecollection`, `aggregationRule`).
-3. **Zelkova-Style DFA Minterm Partitioner & Persistent `z3 -in -smt2` Pool**: compiles IAM globs, ARN patterns, and SQL `LIKE` clauses into disjoint finite character-class DFAs (`regex-automata`) in `QF_LIA` (**`9.5x` faster** than raw Z3 `QF_SLIA` regex queries), solves via persistent `z3 -in -smt2` workers with post-`(reset)` `:timeout`/`:rlimit` re-assertion and `Optimize` minimal witnesses, and re-evaluates every `SAT` witness in-process before reporting a finding.
+3. **Zelkova-Style DFA Minterm Partitioner & Persistent `z3 -in -smt2` Pool**: compiles IAM globs, ARN patterns, and SQL `LIKE` clauses into disjoint finite character-class DFAs (`regex-automata`) in `QF_LIA` (**`10.0x` faster** than raw Z3 `QF_SLIA` regex queries), solves via persistent `z3 -in -smt2` workers with post-`(reset)` `:timeout`/`:rlimit` re-assertion and `Optimize` minimal witnesses, and re-evaluates every `SAT` witness in-process before reporting a finding.
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/FRAGMENTS.md](docs/FRAGMENTS.md), and [docs/SECURITY-MODEL.md](docs/SECURITY-MODEL.md) for full details.
 
@@ -122,13 +122,13 @@ Reproduce locally with `python3 benchmarks/run_benchmarks.py && python3 benchmar
 | Metric | Result | Notes |
 | :--- | :--- | :--- |
 | **80-Case Detection F1** | **`100.0%`** (`48/48` TP, `0/32` FP) | 20 TS/Py Contracts + 20 PostgreSQL RLS + 20 IAM JSON + 20 K8s RBAC YAML |
-| **Differential Runtime Conformance** | **4/4 live oracles pass** | Verified against real `node`, `python3`, `go` (`evaluation_helpers.go` 68/68), and PostgreSQL `18.6` |
+| **Differential Runtime Conformance** | **5/5 live oracle suites pass** | Verified against real `node`, `python3`, `go` (`evaluation_helpers.go` 68/68), 88-vector 6-layer IAM truth table, and PostgreSQL `18.6` |
 | **Fail-Closed Fault Injection** | **`5/5`** (`exit 2`) | Missing `--offline` Z3, tampered wheel SHA-256, `:rlimit` timeout, `OUT_OF_FRAGMENT`, worker `SIGKILL` |
-| **Hook Non-Target Passthrough** | **`2.84 ms` P50** / `3.23 ms` P95 | 60 cold OS process spawns (`PreToolUse` JSON on stdin, zero Z3 spawn) |
-| **Persistent Z3 Obligation Solve** | **`1.55 ms` P50** / `8.44 ms` P95 | Measured across 332 live SMT-LIB2 obligations |
-| **Single-File Cold End-to-End Proof** | **`23.79 ms` P50** / `105.99 ms` P95 | Full CLI parse + lowering + Z3 check-sat + witness validation |
-| **DFA Minterm (`QF_LIA`) vs Raw `QF_SLIA`** | **`14.44 ms` vs `136.69 ms`** | **`9.5x` speedup** on multi-wildcard IAM/glob equivalence obligations |
-| **Footprint** | **`8.73 MB` binary / `37.48 MB` RSS** | Stripped LTO release binary including `z3` child RSS |
+| **Hook Non-Target Passthrough** | **`2.61 ms` P50** / `2.93 ms` P95 | 60 cold OS process spawns (`PreToolUse` JSON on stdin, zero Z3 spawn) |
+| **Persistent Z3 Obligation Solve** | **`1.52 ms` P50** / `7.95 ms` P95 | Measured across 338 live SMT-LIB2 obligations |
+| **Single-File Cold End-to-End Proof** | **`20.16 ms` P50** / `120.01 ms` P95 | Full CLI parse + lowering + Z3 check-sat + witness validation |
+| **DFA Minterm (`QF_LIA`) vs Raw `QF_SLIA`** | **`13.53 ms` vs `134.90 ms`** | **`10.0x` speedup** on multi-wildcard IAM/glob equivalence obligations |
+| **Footprint** | **`8.81 MB` binary / `39.28 MB` RSS** | Stripped LTO release binary including `z3` child RSS |
 
 ## Installation
 
@@ -158,8 +158,8 @@ uvx proofvouch doctor
 
 ### Z3 Solver Resolution (3-Tier Bootstrap)
 
-1. Uses `PROOFVOUCH_Z3_PATH` / `--z3-bin` or `z3` (`>= 4.12`) on `PATH` when already installed (`brew install z3`, `apt-get install z3`).
-2. Otherwise downloads the pinned `z3-solver==5.5.0.0` wheel over HTTPS, verifies both the outer archive SHA-256 and inner `z3` binary SHA-256 before atomic rename into `~/.cache/proofvouch/z3/5.5.0.0/` (`proofvouch doctor --install-solver`).
+1. Uses `PROOFVOUCH_Z3_BIN` (or `PROOFVOUCH_Z3_PATH`) / `--z3-bin` or `z3` (`>= 4.12`) on `PATH` when already installed (`brew install z3`, `apt-get install z3`).
+2. Otherwise downloads the pinned `z3-solver==5.5.0.0` wheel over HTTPS (GitHub Releases primary, PyPI CDN fallback), verifies both the outer archive SHA-256 and inner `z3` binary SHA-256 before atomic rename into `~/.cache/proofvouch/z3/5.5.0/bin/` (`proofvouch solver install` or `proofvouch doctor --install-solver`).
 3. Under `--offline` (or `offline = true` in `.proofvouch.toml`), network downloads are disabled and missing `z3` fails closed with `exit 2`.
 
 ## Coding-Agent Integration (Hooks, MCP, Plugins, Skill)
@@ -217,7 +217,7 @@ claude mcp add proofvouch -- proofvouch mcp
 - uses: apebrahimi/proofvouch@v0.1.0
   with:
     path: "."
-    diff-only: "true"
+    diff: "true"
     sarif-file: "proofvouch.sarif"
 ```
 
