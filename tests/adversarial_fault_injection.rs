@@ -222,17 +222,21 @@ export function sumTo(n: number): number {
     assert_eq!(ts_env.findings[0].id, "CODE_LOOP_INVARIANT_V02");
 }
 
-/// Class 5: External `SIGKILL` of live Z3 worker process is detected and cleanly respawned.
+/// Class 5: External force-kill (`SIGKILL` / `taskkill /F`) of live Z3 worker process is detected and cleanly respawned.
 #[test]
-#[cfg(unix)]
 fn fault_class_5_sigkill_of_z3_worker_is_cleanly_respawned() {
     let cfg = VerifyConfig::default();
     let pool = SolverPool::new(&cfg, 1).unwrap();
     let first_pid = pool.active_worker_pid().unwrap();
 
-    // Kill the underlying Z3 process with SIGKILL (-9)
+    #[cfg(unix)]
     let kill_status = Command::new("kill")
         .args(["-9", &first_pid.to_string()])
+        .status()
+        .unwrap();
+    #[cfg(windows)]
+    let kill_status = Command::new("taskkill")
+        .args(["/F", "/PID", &first_pid.to_string()])
         .status()
         .unwrap();
     assert!(kill_status.success());
