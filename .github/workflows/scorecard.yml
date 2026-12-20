@@ -13,6 +13,7 @@ permissions: read-all
 jobs:
   analysis:
     name: Scorecard analysis
+    if: github.event.repository.private == false
     runs-on: ubuntu-latest
     permissions:
       security-events: write

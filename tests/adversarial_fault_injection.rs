@@ -9,7 +9,7 @@ use proofvouch::domains::iam::verify_iam_str;
 use proofvouch::domains::rbac::verify_rbac_str;
 use proofvouch::domains::rls::verify_sql_str;
 use proofvouch::output::ProofStatus;
-use proofvouch::solver::bootstrap::{current_wheel_spec, sha256_hex};
+use proofvouch::solver::bootstrap::{current_wheel_spec, resolve_or_bootstrap_z3, sha256_hex};
 use proofvouch::solver::smtlib::{SmtExpr, SmtObligation, SmtSort, SmtVal};
 use proofvouch::solver::{SolveVerdict, SolverPool};
 
@@ -310,8 +310,11 @@ fn witness_sanitization_emit_smt2_and_cvc5_cross_check_are_airtight() {
         .map(|e| e.path())
         .collect();
     assert!(smt_files.len() >= 3);
+    let z3_bin = resolve_or_bootstrap_z3(&VerifyConfig::default())
+        .unwrap()
+        .binary_path;
     for sf in &smt_files {
-        let z3_out = Command::new("z3").arg(sf).output().unwrap();
+        let z3_out = Command::new(&z3_bin).arg(sf).output().unwrap();
         let z3_stdout = String::from_utf8_lossy(&z3_out.stdout);
         assert!(
             z3_out.status.success() && !z3_stdout.contains("(error"),

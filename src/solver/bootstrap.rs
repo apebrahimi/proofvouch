@@ -2,6 +2,8 @@ use std::fs;
 use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -58,6 +60,9 @@ pub const PINNED_WHEELS: &[WheelSpec] = &[
 ];
 
 const WINDOWS_RUNTIME_DLL_SUFFIX: &str = ".dll";
+
+static TIER3_BOOTSTRAP_LOCK: Mutex<()> = Mutex::new(());
+static BOOTSTRAP_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ResolvedSolver {
@@ -223,6 +228,53 @@ pub fn resolve_or_bootstrap_z3(cfg: &VerifyConfig) -> Result<ResolvedSolver, Boo
 
     // Tier 3: Cached SHA-256-verified Z3 5.5.0 wheel extraction
     let spec = current_wheel_spec()?;
+    resolve_or_bootstrap_tier3_with(cfg, spec, true, || install_pinned_wheel(cfg, spec))
+}
+
+fn load_verified_cached_tier3(
+    cached_bin: &Path,
+    expected_binary_sha256: &str,
+    run_version_probe: bool,
+) -> Result<Option<ResolvedSolver>, BootstrapError> {
+    if !cached_bin.is_file() {
+        return Ok(None);
+    }
+    let bytes = fs::read(cached_bin).map_err(|e| BootstrapError {
+        code: "SOLVER_CACHE_IO_ERROR",
+        message: format!("Failed reading cached Z3 at {}: {e}", cached_bin.display()),
+    })?;
+    let actual_sha = sha256_hex(&bytes);
+    if actual_sha != expected_binary_sha256 {
+        let _ = fs::remove_file(cached_bin);
+        return Err(BootstrapError {
+            code: "SOLVER_SHA256_MISMATCH",
+            message: format!(
+                "Cached Z3 binary SHA-256 mismatch at {}: expected {expected_binary_sha256}, got {actual_sha}",
+                cached_bin.display()
+            ),
+        });
+    }
+    let ver = if run_version_probe {
+        validate_z3_binary(cached_bin)?
+    } else {
+        PINNED_Z3_VERSION.to_string()
+    };
+    Ok(Some(ResolvedSolver {
+        binary_path: cached_bin.to_path_buf(),
+        version: ver,
+        tier: "tier3_cached_wheel",
+    }))
+}
+
+fn resolve_or_bootstrap_tier3_with<F>(
+    cfg: &VerifyConfig,
+    spec: &WheelSpec,
+    run_version_probe: bool,
+    installer: F,
+) -> Result<ResolvedSolver, BootstrapError>
+where
+    F: FnOnce() -> Result<ResolvedSolver, BootstrapError>,
+{
     let bin_name = if spec.is_windows { "z3.exe" } else { "z3" };
     let z3_cache_dir = cfg
         .effective_cache_dir()
@@ -231,29 +283,10 @@ pub fn resolve_or_bootstrap_z3(cfg: &VerifyConfig) -> Result<ResolvedSolver, Boo
         .join("bin");
     let cached_bin = z3_cache_dir.join(bin_name);
 
-    if cached_bin.is_file() {
-        let bytes = fs::read(&cached_bin).map_err(|e| BootstrapError {
-            code: "SOLVER_CACHE_IO_ERROR",
-            message: format!("Failed reading cached Z3 at {}: {e}", cached_bin.display()),
-        })?;
-        let actual_sha = sha256_hex(&bytes);
-        if actual_sha != spec.binary_sha256 {
-            let _ = fs::remove_file(&cached_bin);
-            return Err(BootstrapError {
-                code: "SOLVER_SHA256_MISMATCH",
-                message: format!(
-                    "Cached Z3 binary SHA-256 mismatch at {}: expected {}, got {actual_sha}",
-                    cached_bin.display(),
-                    spec.binary_sha256
-                ),
-            });
-        }
-        let ver = validate_z3_binary(&cached_bin)?;
-        return Ok(ResolvedSolver {
-            binary_path: cached_bin,
-            version: ver,
-            tier: "tier3_cached_wheel",
-        });
+    if let Some(resolved) =
+        load_verified_cached_tier3(&cached_bin, spec.binary_sha256, run_version_probe)?
+    {
+        return Ok(resolved);
     }
 
     if cfg.offline {
@@ -264,7 +297,17 @@ pub fn resolve_or_bootstrap_z3(cfg: &VerifyConfig) -> Result<ResolvedSolver, Boo
         });
     }
 
-    install_pinned_wheel(cfg, spec)
+    let _guard = TIER3_BOOTSTRAP_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+    if let Some(resolved) =
+        load_verified_cached_tier3(&cached_bin, spec.binary_sha256, run_version_probe)?
+    {
+        return Ok(resolved);
+    }
+
+    installer()
 }
 
 pub fn install_pinned_wheel(
@@ -447,26 +490,29 @@ pub fn extract_and_verify_wheel(
         message: format!("Failed creating {}: {e}", dest_dir.display()),
     })?;
 
-    let pid = std::process::id();
     for (dll_name, dll_bytes) in extracted_dlls {
-        let dll_tmp = dest_dir.join(format!("{dll_name}.tmp-{pid}"));
+        let dll_tmp = next_tmp_path(&dest_dir, &dll_name);
         let dll_final = dest_dir.join(&dll_name);
-        fs::write(&dll_tmp, &dll_bytes).map_err(|e| BootstrapError {
-            code: "SOLVER_CACHE_IO_ERROR",
-            message: format!("Failed writing {}: {e}", dll_tmp.display()),
+        fs::write(&dll_tmp, &dll_bytes).map_err(|e| {
+            let _ = fs::remove_file(&dll_tmp);
+            BootstrapError {
+                code: "SOLVER_CACHE_IO_ERROR",
+                message: format!("Failed writing {}: {e}", dll_tmp.display()),
+            }
         })?;
-        fs::rename(&dll_tmp, &dll_final).map_err(|e| BootstrapError {
-            code: "SOLVER_CACHE_IO_ERROR",
-            message: format!("Failed atomic rename to {}: {e}", dll_final.display()),
-        })?;
+        let dll_sha = sha256_hex(&dll_bytes);
+        rename_or_reuse_verified(&dll_tmp, &dll_final, &dll_sha)?;
     }
 
     let bin_filename = if is_windows { "z3.exe" } else { "z3" };
-    let tmp_path = dest_dir.join(format!("{bin_filename}.tmp-{pid}"));
+    let tmp_path = next_tmp_path(&dest_dir, bin_filename);
     let final_path = dest_dir.join(bin_filename);
-    fs::write(&tmp_path, &bin_bytes).map_err(|e| BootstrapError {
-        code: "SOLVER_CACHE_IO_ERROR",
-        message: format!("Failed writing {}: {e}", tmp_path.display()),
+    fs::write(&tmp_path, &bin_bytes).map_err(|e| {
+        let _ = fs::remove_file(&tmp_path);
+        BootstrapError {
+            code: "SOLVER_CACHE_IO_ERROR",
+            message: format!("Failed writing {}: {e}", tmp_path.display()),
+        }
     })?;
 
     #[cfg(unix)]
@@ -475,10 +521,7 @@ pub fn extract_and_verify_wheel(
         let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o755));
     }
 
-    fs::rename(&tmp_path, &final_path).map_err(|e| BootstrapError {
-        code: "SOLVER_CACHE_IO_ERROR",
-        message: format!("Failed atomic rename to {}: {e}", final_path.display()),
-    })?;
+    rename_or_reuse_verified(&tmp_path, &final_path, expected_binary_sha256)?;
 
     let ver = if run_version_probe {
         validate_z3_binary(&final_path)?
@@ -491,6 +534,52 @@ pub fn extract_and_verify_wheel(
         version: ver,
         tier: "tier3_bootstrapped_wheel",
     })
+}
+
+fn next_tmp_path(dest_dir: &Path, filename: &str) -> PathBuf {
+    let pid = std::process::id();
+    let seq = BOOTSTRAP_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    dest_dir.join(format!("{filename}.tmp-{pid}-{seq}"))
+}
+
+fn rename_or_reuse_verified(
+    tmp_path: &Path,
+    final_path: &Path,
+    expected_sha256: &str,
+) -> Result<(), BootstrapError> {
+    rename_or_reuse_verified_with(tmp_path, final_path, expected_sha256, |from, to| {
+        fs::rename(from, to)
+    })
+}
+
+fn rename_or_reuse_verified_with<F>(
+    tmp_path: &Path,
+    final_path: &Path,
+    expected_sha256: &str,
+    rename_fn: F,
+) -> Result<(), BootstrapError>
+where
+    F: FnOnce(&Path, &Path) -> std::io::Result<()>,
+{
+    match rename_fn(tmp_path, final_path) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            let _ = fs::remove_file(tmp_path);
+            let is_perm_or_win_lock = e.kind() == std::io::ErrorKind::PermissionDenied
+                || (cfg!(windows) && e.raw_os_error() == Some(32));
+            if is_perm_or_win_lock && final_path.is_file() {
+                if let Ok(existing_bytes) = fs::read(final_path) {
+                    if sha256_hex(&existing_bytes) == expected_sha256 {
+                        return Ok(());
+                    }
+                }
+            }
+            Err(BootstrapError {
+                code: "SOLVER_CACHE_IO_ERROR",
+                message: format!("Failed atomic rename to {}: {e}", final_path.display()),
+            })
+        }
+    }
 }
 
 #[cfg(test)]
@@ -567,6 +656,244 @@ mod tests {
                 .unwrap();
         assert!(ok.binary_path.exists());
         assert!(tmp_dir.join("z3/5.5.0/bin/vcruntime140.dll").exists());
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn concurrent_8_threads_extract_and_verify_wheel_same_cache_root() {
+        use std::sync::{Arc, Barrier};
+
+        let tmp_dir =
+            std::env::temp_dir().join(format!("pv-boot-8t-extract-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        fs::create_dir_all(&tmp_dir).unwrap();
+
+        let fake_bin = b"#!/bin/sh\necho 'Z3 version 5.5.0 - 64 bit'\n";
+        let bin_sha = sha256_hex(fake_bin);
+        let dll1_bytes = b"VCRUNTIME140_DLL_PAYLOAD";
+        let dll2_bytes = b"LIBZ3_DLL_PAYLOAD";
+
+        let mut zip_buf = Cursor::new(Vec::new());
+        {
+            let mut zw = zip::ZipWriter::new(&mut zip_buf);
+            let opts = zip::write::SimpleFileOptions::default();
+            zw.start_file("z3/bin/z3.exe", opts).unwrap();
+            zw.write_all(fake_bin).unwrap();
+            zw.start_file("z3/lib/vcruntime140.dll", opts).unwrap();
+            zw.write_all(dll1_bytes).unwrap();
+            zw.start_file("z3/lib/libz3.dll", opts).unwrap();
+            zw.write_all(dll2_bytes).unwrap();
+            zw.finish().unwrap();
+        }
+        let wheel_bytes = Arc::new(zip_buf.into_inner());
+        let wheel_sha = Arc::new(sha256_hex(&wheel_bytes));
+        let bin_sha = Arc::new(bin_sha);
+        let cache_root = Arc::new(tmp_dir.clone());
+        let barrier = Arc::new(Barrier::new(8));
+
+        let mut handles = Vec::with_capacity(8);
+        for _ in 0..8 {
+            let wb = Arc::clone(&wheel_bytes);
+            let ws = Arc::clone(&wheel_sha);
+            let bs = Arc::clone(&bin_sha);
+            let cr = Arc::clone(&cache_root);
+            let bar = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                bar.wait();
+                extract_and_verify_wheel(&wb, &ws, &bs, true, &cr, false)
+            }));
+        }
+
+        for h in handles {
+            let resolved = h.join().expect("thread panicked").unwrap();
+            assert_eq!(resolved.version, PINNED_Z3_VERSION);
+            assert_eq!(resolved.tier, "tier3_bootstrapped_wheel");
+            assert!(resolved.binary_path.is_file());
+        }
+
+        let bin_dir = tmp_dir.join("z3").join(PINNED_Z3_VERSION).join("bin");
+        assert_eq!(
+            sha256_hex(&fs::read(bin_dir.join("z3.exe")).unwrap()),
+            *bin_sha
+        );
+        assert_eq!(
+            sha256_hex(&fs::read(bin_dir.join("vcruntime140.dll")).unwrap()),
+            sha256_hex(dll1_bytes)
+        );
+        assert_eq!(
+            sha256_hex(&fs::read(bin_dir.join("libz3.dll")).unwrap()),
+            sha256_hex(dll2_bytes)
+        );
+
+        // Also stress-test Unix executable probe concurrency (8 threads running `z3 --version` + rename)
+        #[cfg(unix)]
+        {
+            let mut unix_zip = Cursor::new(Vec::new());
+            {
+                let mut zw = zip::ZipWriter::new(&mut unix_zip);
+                let opts = zip::write::SimpleFileOptions::default();
+                zw.start_file("z3/bin/z3", opts).unwrap();
+                zw.write_all(fake_bin).unwrap();
+                zw.finish().unwrap();
+            }
+            let unix_wb = Arc::new(unix_zip.into_inner());
+            let unix_ws = Arc::new(sha256_hex(&unix_wb));
+            let unix_bar = Arc::new(Barrier::new(8));
+            let mut unix_handles = Vec::with_capacity(8);
+            for _ in 0..8 {
+                let wb = Arc::clone(&unix_wb);
+                let ws = Arc::clone(&unix_ws);
+                let bs = Arc::clone(&bin_sha);
+                let cr = Arc::clone(&cache_root);
+                let bar = Arc::clone(&unix_bar);
+                unix_handles.push(std::thread::spawn(move || {
+                    bar.wait();
+                    extract_and_verify_wheel(&wb, &ws, &bs, false, &cr, true)
+                }));
+            }
+            for h in unix_handles {
+                let resolved = h.join().expect("unix thread panicked").unwrap();
+                assert_eq!(resolved.version, "5.5.0");
+            }
+        }
+
+        // Verify zero leftover `.tmp-*` files remain in bin_dir
+        for entry in fs::read_dir(&bin_dir).unwrap() {
+            let name = entry.unwrap().file_name().to_string_lossy().to_string();
+            assert!(!name.contains(".tmp-"), "Leftover temp file: {name}");
+        }
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn concurrent_tier3_mutex_bootstraps_once_and_reuses_cached_binary() {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::{Arc, Barrier};
+
+        let tmp_dir = std::env::temp_dir().join(format!("pv-boot-8t-mutex-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        fs::create_dir_all(&tmp_dir).unwrap();
+
+        let fake_bin = b"#!/bin/sh\necho 'Z3 version 5.5.0 - 64 bit'\n";
+        let bin_sha_str = sha256_hex(fake_bin);
+        let mut zip_buf = Cursor::new(Vec::new());
+        {
+            let mut zw = zip::ZipWriter::new(&mut zip_buf);
+            let opts = zip::write::SimpleFileOptions::default();
+            let entry_name = if cfg!(windows) {
+                "z3/bin/z3.exe"
+            } else {
+                "z3/bin/z3"
+            };
+            zw.start_file(entry_name, opts).unwrap();
+            zw.write_all(fake_bin).unwrap();
+            zw.finish().unwrap();
+        }
+        let wheel_bytes = Arc::new(zip_buf.into_inner());
+        let wheel_sha_str = sha256_hex(&wheel_bytes);
+
+        let install_calls = Arc::new(AtomicUsize::new(0));
+        let barrier = Arc::new(Barrier::new(8));
+        let mut handles = Vec::with_capacity(8);
+
+        for _ in 0..8 {
+            let wb = Arc::clone(&wheel_bytes);
+            let ws = wheel_sha_str.clone();
+            let bs = bin_sha_str.clone();
+            let dir = tmp_dir.clone();
+            let calls = Arc::clone(&install_calls);
+            let bar = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                let ws_ref: &'static str = Box::leak(ws.into_boxed_str());
+                let bs_ref: &'static str = Box::leak(bs.into_boxed_str());
+                let spec = WheelSpec {
+                    target: "test-target",
+                    filename: "test.whl",
+                    wheel_sha256: ws_ref,
+                    binary_sha256: bs_ref,
+                    is_windows: cfg!(windows),
+                };
+                let cfg = VerifyConfig {
+                    cache_dir: Some(dir.clone()),
+                    ..VerifyConfig::default()
+                };
+                let probe = cfg!(unix);
+                bar.wait();
+                resolve_or_bootstrap_tier3_with(&cfg, &spec, probe, || {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    std::thread::sleep(std::time::Duration::from_millis(15));
+                    extract_and_verify_wheel(&wb, ws_ref, bs_ref, spec.is_windows, &dir, probe)
+                })
+            }));
+        }
+
+        let mut bootstrapped_count = 0usize;
+        let mut cached_count = 0usize;
+        for h in handles {
+            let res = h.join().expect("thread panicked").unwrap();
+            match res.tier {
+                "tier3_bootstrapped_wheel" => bootstrapped_count += 1,
+                "tier3_cached_wheel" => cached_count += 1,
+                other => panic!("unexpected tier: {other}"),
+            }
+        }
+        assert_eq!(install_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(bootstrapped_count, 1);
+        assert_eq!(cached_count, 7);
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn permission_denied_on_rename_reuses_verified_final_path_only() {
+        let tmp_dir = std::env::temp_dir().join(format!("pv-boot-perm-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        fs::create_dir_all(&tmp_dir).unwrap();
+
+        let valid_bytes = b"VERIFIED_Z3_EXE_PAYLOAD";
+        let valid_sha = sha256_hex(valid_bytes);
+        let final_path = tmp_dir.join("z3.exe");
+        let tmp_path = tmp_dir.join("z3.exe.tmp-1-1");
+
+        // 1. Pre-existing final_path with matching SHA-256 + PermissionDenied -> Ok(()), tmp removed
+        fs::write(&final_path, valid_bytes).unwrap();
+        fs::write(&tmp_path, valid_bytes).unwrap();
+        rename_or_reuse_verified_with(&tmp_path, &final_path, &valid_sha, |_, _| {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "Access is denied",
+            ))
+        })
+        .unwrap();
+        assert!(!tmp_path.exists());
+
+        // 2. Pre-existing final_path with mismatched SHA-256 + PermissionDenied -> Err
+        fs::write(&final_path, b"TAMPERED_PAYLOAD").unwrap();
+        fs::write(&tmp_path, valid_bytes).unwrap();
+        let err = rename_or_reuse_verified_with(&tmp_path, &final_path, &valid_sha, |_, _| {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "Access is denied",
+            ))
+        })
+        .unwrap_err();
+        assert_eq!(err.code, "SOLVER_CACHE_IO_ERROR");
+        assert!(!tmp_path.exists());
+
+        // 3. Missing final_path + PermissionDenied -> Err
+        let _ = fs::remove_file(&final_path);
+        fs::write(&tmp_path, valid_bytes).unwrap();
+        let err2 = rename_or_reuse_verified_with(&tmp_path, &final_path, &valid_sha, |_, _| {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "Access is denied",
+            ))
+        })
+        .unwrap_err();
+        assert_eq!(err2.code, "SOLVER_CACHE_IO_ERROR");
+        assert!(!tmp_path.exists());
 
         let _ = fs::remove_dir_all(&tmp_dir);
     }
