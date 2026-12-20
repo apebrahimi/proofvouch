@@ -49,13 +49,26 @@ struct Z3Worker {
 
 impl Z3Worker {
     fn spawn(binary_path: &Path) -> Result<Self, String> {
-        let mut child = Command::new(binary_path)
-            .args(["-in", "-smt2"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|e| format!("Failed spawning {}: {e}", binary_path.display()))?;
+        let mut spawn_attempts = 0usize;
+        let mut child = loop {
+            match Command::new(binary_path)
+                .args(["-in", "-smt2"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+            {
+                Ok(c) => break c,
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::ExecutableFileBusy
+                        && spawn_attempts < 10 =>
+                {
+                    spawn_attempts += 1;
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(e) => return Err(format!("Failed spawning {}: {e}", binary_path.display())),
+            }
+        };
 
         let stdin = child
             .stdin

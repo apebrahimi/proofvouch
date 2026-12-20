@@ -863,11 +863,24 @@ def measure_peak_rss_mb(cmd: List[str]) -> float:
     return 0.0
 
 
+def resolve_z3_binary() -> str:
+    try:
+        doc_raw = subprocess.check_output(
+            [str(BINARY), "doctor", "--json"], stderr=subprocess.DEVNULL
+        ).decode("utf-8")
+        z3_path = json.loads(doc_raw).get("z3", {}).get("binary_path")
+        if z3_path and Path(z3_path).is_file():
+            return str(z3_path)
+    except Exception:
+        pass
+    return shutil.which("z3") or "/opt/homebrew/bin/z3"
+
+
 def benchmark_dfa_vs_qf_slia() -> Dict[str, float]:
     """Benchmarks Z3 5.5.0 solving an overlapping 6-pattern ARN/glob negation
     encoded via proofvouch DFA minterm QF_LIA vs native Z3 QF_SLIA str.in_re.
     """
-    z3_bin = shutil.which("z3") or "/opt/homebrew/bin/z3"
+    z3_bin = resolve_z3_binary()
     qf_lia_script = """
 (set-option :produce-models true)
 (declare-const cls Int)

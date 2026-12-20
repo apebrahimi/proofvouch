@@ -35,10 +35,18 @@ jobs:
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           components: rustfmt, clippy
-      - name: Install PostgreSQL client, Go, Node.js, and Python
+      - name: Ensure PostgreSQL client, Go, Node.js, and Python
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends postgresql-client golang-go nodejs python3
+          MISSING=()
+          command -v psql >/dev/null 2>&1 || MISSING+=(postgresql-client)
+          command -v go >/dev/null 2>&1 || MISSING+=(golang-go)
+          command -v node >/dev/null 2>&1 || MISSING+=(nodejs)
+          command -v python3 >/dev/null 2>&1 || MISSING+=(python3)
+          if [ "${#MISSING[@]}" -gt 0 ]; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends "${MISSING[@]}"
+          fi
+          psql --version && go version && node --version && python3 --version
       - name: Lockstep version, schema & public hygiene check
         run: python3 scripts/bump_version.py --check
       - name: Check formatting

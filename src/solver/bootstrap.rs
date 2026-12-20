@@ -131,14 +131,30 @@ pub fn parse_z3_version(raw: &str) -> Option<(u32, u32, u32, String)> {
     None
 }
 
+fn run_z3_version_with_retry<F>(mut runner: F) -> std::io::Result<std::process::Output>
+where
+    F: FnMut() -> std::io::Result<std::process::Output>,
+{
+    let mut attempts = 0usize;
+    loop {
+        match runner() {
+            Ok(out) => return Ok(out),
+            Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && attempts < 10 => {
+                attempts += 1;
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 pub fn validate_z3_binary(path: &Path) -> Result<String, BootstrapError> {
-    let out = Command::new(path)
-        .arg("--version")
-        .output()
-        .map_err(|e| BootstrapError {
+    let out = run_z3_version_with_retry(|| Command::new(path).arg("--version").output()).map_err(
+        |e| BootstrapError {
             code: "SOLVER_BINARY_INVALID",
             message: format!("Failed executing {}: {e}", path.display()),
-        })?;
+        },
+    )?;
     if !out.status.success() {
         return Err(BootstrapError {
             code: "SOLVER_BINARY_INVALID",
@@ -172,22 +188,31 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     hex::encode(hasher.finalize())
 }
 
-fn find_on_path(bin_name: &str) -> Option<PathBuf> {
-    let path_var = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path_var) {
-        let candidate = dir.join(bin_name);
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-        #[cfg(windows)]
-        {
+fn find_candidates_in_dirs<I>(dirs: I, bin_name: &str, prefer_exe: bool) -> Vec<PathBuf>
+where
+    I: IntoIterator<Item = PathBuf>,
+{
+    let mut out = Vec::new();
+    for dir in dirs {
+        if prefer_exe {
             let exe = dir.join(format!("{bin_name}.exe"));
             if exe.is_file() {
-                return Some(exe);
+                out.push(exe);
             }
         }
+        let candidate = dir.join(bin_name);
+        if candidate.is_file() {
+            out.push(candidate);
+        }
     }
-    None
+    out
+}
+
+fn find_candidates_on_path(bin_name: &str) -> Vec<PathBuf> {
+    let Some(path_var) = std::env::var_os("PATH") else {
+        return Vec::new();
+    };
+    find_candidates_in_dirs(std::env::split_paths(&path_var), bin_name, cfg!(windows))
 }
 
 pub fn resolve_or_bootstrap_z3(cfg: &VerifyConfig) -> Result<ResolvedSolver, BootstrapError> {
@@ -215,7 +240,7 @@ pub fn resolve_or_bootstrap_z3(cfg: &VerifyConfig) -> Result<ResolvedSolver, Boo
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
         .unwrap_or(false);
     if !skip_path {
-        if let Some(sys_bin) = find_on_path("z3") {
+        for sys_bin in find_candidates_on_path("z3") {
             if let Ok(ver) = validate_z3_binary(&sys_bin) {
                 return Ok(ResolvedSolver {
                     binary_path: sys_bin,
@@ -228,7 +253,7 @@ pub fn resolve_or_bootstrap_z3(cfg: &VerifyConfig) -> Result<ResolvedSolver, Boo
 
     // Tier 3: Cached SHA-256-verified Z3 5.5.0 wheel extraction
     let spec = current_wheel_spec()?;
-    resolve_or_bootstrap_tier3_with(cfg, spec, true, || install_pinned_wheel(cfg, spec))
+    resolve_or_bootstrap_tier3_with(cfg, spec, true, || install_pinned_wheel_unlocked(cfg, spec))
 }
 
 fn load_verified_cached_tier3(
@@ -236,13 +261,17 @@ fn load_verified_cached_tier3(
     expected_binary_sha256: &str,
     run_version_probe: bool,
 ) -> Result<Option<ResolvedSolver>, BootstrapError> {
-    if !cached_bin.is_file() {
-        return Ok(None);
-    }
-    let bytes = fs::read(cached_bin).map_err(|e| BootstrapError {
-        code: "SOLVER_CACHE_IO_ERROR",
-        message: format!("Failed reading cached Z3 at {}: {e}", cached_bin.display()),
-    })?;
+    let bytes = match read_with_transient_lock_retry_with(cfg!(windows), || fs::read(cached_bin)) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) if !cached_bin.is_file() => return Ok(None),
+        Err(e) => {
+            return Err(BootstrapError {
+                code: "SOLVER_CACHE_IO_ERROR",
+                message: format!("Failed reading cached Z3 at {}: {e}", cached_bin.display()),
+            });
+        }
+    };
     let actual_sha = sha256_hex(&bytes);
     if actual_sha != expected_binary_sha256 {
         let _ = fs::remove_file(cached_bin);
@@ -311,6 +340,36 @@ where
 }
 
 pub fn install_pinned_wheel(
+    cfg: &VerifyConfig,
+    spec: &'static WheelSpec,
+) -> Result<ResolvedSolver, BootstrapError> {
+    install_pinned_wheel_serialized_with(cfg, spec, true, || fetch_wheel_bytes(spec))
+}
+
+fn install_pinned_wheel_serialized_with<F>(
+    cfg: &VerifyConfig,
+    spec: &WheelSpec,
+    run_version_probe: bool,
+    fetcher: F,
+) -> Result<ResolvedSolver, BootstrapError>
+where
+    F: FnOnce() -> Result<Vec<u8>, BootstrapError>,
+{
+    let _guard = TIER3_BOOTSTRAP_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let wheel_bytes = fetcher()?;
+    extract_and_verify_wheel(
+        &wheel_bytes,
+        spec.wheel_sha256,
+        spec.binary_sha256,
+        spec.is_windows,
+        &cfg.effective_cache_dir(),
+        run_version_probe,
+    )
+}
+
+fn install_pinned_wheel_unlocked(
     cfg: &VerifyConfig,
     spec: &'static WheelSpec,
 ) -> Result<ResolvedSolver, BootstrapError> {
@@ -463,7 +522,15 @@ pub fn extract_and_verify_wheel(
                         code: "SOLVER_WHEEL_CORRUPT",
                         message: format!("Failed decompressing DLL {name}: {e}"),
                     })?;
-                    extracted_dlls.push((lower, buf));
+                    if let Some((_, existing_buf)) =
+                        extracted_dlls.iter_mut().find(|(n, _)| n == &lower)
+                    {
+                        if name.contains("/bin/") {
+                            *existing_buf = buf;
+                        }
+                    } else {
+                        extracted_dlls.push((lower, buf));
+                    }
                 }
             }
         }
@@ -518,7 +585,16 @@ pub fn extract_and_verify_wheel(
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o755));
+        fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o755)).map_err(|e| {
+            let _ = fs::remove_file(&tmp_path);
+            BootstrapError {
+                code: "SOLVER_CACHE_IO_ERROR",
+                message: format!(
+                    "Failed setting executable permissions on {}: {e}",
+                    tmp_path.display()
+                ),
+            }
+        })?;
     }
 
     rename_or_reuse_verified(&tmp_path, &final_path, expected_binary_sha256)?;
@@ -542,33 +618,66 @@ fn next_tmp_path(dest_dir: &Path, filename: &str) -> PathBuf {
     dest_dir.join(format!("{filename}.tmp-{pid}-{seq}"))
 }
 
+fn is_lock_or_permission_error(err: &std::io::Error, is_windows_platform: bool) -> bool {
+    err.kind() == std::io::ErrorKind::PermissionDenied
+        || (is_windows_platform && matches!(err.raw_os_error(), Some(5 | 32 | 33)))
+}
+
+fn read_with_transient_lock_retry_with<R>(
+    is_windows_platform: bool,
+    mut read_fn: R,
+) -> std::io::Result<Vec<u8>>
+where
+    R: FnMut() -> std::io::Result<Vec<u8>>,
+{
+    let mut attempts = 0usize;
+    loop {
+        match read_fn() {
+            Ok(bytes) => return Ok(bytes),
+            Err(e) if is_lock_or_permission_error(&e, is_windows_platform) && attempts < 8 => {
+                attempts += 1;
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 fn rename_or_reuse_verified(
     tmp_path: &Path,
     final_path: &Path,
     expected_sha256: &str,
 ) -> Result<(), BootstrapError> {
-    rename_or_reuse_verified_with(tmp_path, final_path, expected_sha256, |from, to| {
-        fs::rename(from, to)
-    })
+    rename_or_reuse_verified_inner(
+        tmp_path,
+        final_path,
+        expected_sha256,
+        cfg!(windows),
+        |from, to| fs::rename(from, to),
+        |target| fs::read(target),
+    )
 }
 
-fn rename_or_reuse_verified_with<F>(
+fn rename_or_reuse_verified_inner<F, R>(
     tmp_path: &Path,
     final_path: &Path,
     expected_sha256: &str,
+    is_windows_platform: bool,
     rename_fn: F,
+    mut read_fn: R,
 ) -> Result<(), BootstrapError>
 where
     F: FnOnce(&Path, &Path) -> std::io::Result<()>,
+    R: FnMut(&Path) -> std::io::Result<Vec<u8>>,
 {
     match rename_fn(tmp_path, final_path) {
         Ok(()) => Ok(()),
         Err(e) => {
             let _ = fs::remove_file(tmp_path);
-            let is_perm_or_win_lock = e.kind() == std::io::ErrorKind::PermissionDenied
-                || (cfg!(windows) && e.raw_os_error() == Some(32));
-            if is_perm_or_win_lock && final_path.is_file() {
-                if let Ok(existing_bytes) = fs::read(final_path) {
+            if is_lock_or_permission_error(&e, is_windows_platform) {
+                if let Ok(existing_bytes) =
+                    read_with_transient_lock_retry_with(is_windows_platform, || read_fn(final_path))
+                {
                     if sha256_hex(&existing_bytes) == expected_sha256 {
                         return Ok(());
                     }
@@ -792,7 +901,8 @@ mod tests {
             zw.finish().unwrap();
         }
         let wheel_bytes = Arc::new(zip_buf.into_inner());
-        let wheel_sha_str = sha256_hex(&wheel_bytes);
+        let ws_ref: &'static str = Box::leak(sha256_hex(&wheel_bytes).into_boxed_str());
+        let bs_ref: &'static str = Box::leak(bin_sha_str.into_boxed_str());
 
         let install_calls = Arc::new(AtomicUsize::new(0));
         let barrier = Arc::new(Barrier::new(8));
@@ -800,14 +910,10 @@ mod tests {
 
         for _ in 0..8 {
             let wb = Arc::clone(&wheel_bytes);
-            let ws = wheel_sha_str.clone();
-            let bs = bin_sha_str.clone();
             let dir = tmp_dir.clone();
             let calls = Arc::clone(&install_calls);
             let bar = Arc::clone(&barrier);
             handles.push(std::thread::spawn(move || {
-                let ws_ref: &'static str = Box::leak(ws.into_boxed_str());
-                let bs_ref: &'static str = Box::leak(bs.into_boxed_str());
                 let spec = WheelSpec {
                     target: "test-target",
                     filename: "test.whl",
@@ -843,6 +949,46 @@ mod tests {
         assert_eq!(bootstrapped_count, 1);
         assert_eq!(cached_count, 7);
 
+        // Also verify direct `install_pinned_wheel` path shares `TIER3_BOOTSTRAP_LOCK`
+        // (max concurrent active installers across 4 racing threads must be strictly 1).
+        let active = Arc::new(AtomicUsize::new(0));
+        let max_active = Arc::new(AtomicUsize::new(0));
+        let bar2 = Arc::new(Barrier::new(4));
+        let mut install_handles = Vec::with_capacity(4);
+        for _ in 0..4 {
+            let wb = Arc::clone(&wheel_bytes);
+            let dir = tmp_dir.clone();
+            let act = Arc::clone(&active);
+            let max_act = Arc::clone(&max_active);
+            let bar = Arc::clone(&bar2);
+            install_handles.push(std::thread::spawn(move || {
+                let spec = WheelSpec {
+                    target: "test-target",
+                    filename: "test.whl",
+                    wheel_sha256: ws_ref,
+                    binary_sha256: bs_ref,
+                    is_windows: cfg!(windows),
+                };
+                let cfg = VerifyConfig {
+                    cache_dir: Some(dir),
+                    ..VerifyConfig::default()
+                };
+                let probe = cfg!(unix);
+                bar.wait();
+                install_pinned_wheel_serialized_with(&cfg, &spec, probe, || {
+                    let cur = act.fetch_add(1, Ordering::SeqCst) + 1;
+                    max_act.fetch_max(cur, Ordering::SeqCst);
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                    act.fetch_sub(1, Ordering::SeqCst);
+                    Ok((*wb).clone())
+                })
+            }));
+        }
+        for h in install_handles {
+            h.join().expect("install thread panicked").unwrap();
+        }
+        assert_eq!(max_active.load(Ordering::SeqCst), 1);
+
         let _ = fs::remove_dir_all(&tmp_dir);
     }
 
@@ -860,40 +1006,170 @@ mod tests {
         // 1. Pre-existing final_path with matching SHA-256 + PermissionDenied -> Ok(()), tmp removed
         fs::write(&final_path, valid_bytes).unwrap();
         fs::write(&tmp_path, valid_bytes).unwrap();
-        rename_or_reuse_verified_with(&tmp_path, &final_path, &valid_sha, |_, _| {
-            Err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                "Access is denied",
-            ))
-        })
+        rename_or_reuse_verified_inner(
+            &tmp_path,
+            &final_path,
+            &valid_sha,
+            false,
+            |_, _| {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "Access is denied",
+                ))
+            },
+            |p| fs::read(p),
+        )
         .unwrap();
         assert!(!tmp_path.exists());
 
-        // 2. Pre-existing final_path with mismatched SHA-256 + PermissionDenied -> Err
-        fs::write(&final_path, b"TAMPERED_PAYLOAD").unwrap();
+        // 2. Windows ERROR_SHARING_VIOLATION (32) and ERROR_LOCK_VIOLATION (33) succeed on Windows,
+        //    whereas Unix raw errno 32 (EPIPE) fails closed on Unix!
+        for win_code in [32, 33] {
+            fs::write(&tmp_path, valid_bytes).unwrap();
+            rename_or_reuse_verified_inner(
+                &tmp_path,
+                &final_path,
+                &valid_sha,
+                true,
+                |_, _| Err(std::io::Error::from_raw_os_error(win_code)),
+                |p| fs::read(p),
+            )
+            .unwrap();
+            assert!(!tmp_path.exists());
+        }
         fs::write(&tmp_path, valid_bytes).unwrap();
-        let err = rename_or_reuse_verified_with(&tmp_path, &final_path, &valid_sha, |_, _| {
-            Err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                "Access is denied",
-            ))
-        })
+        let unix_epipe = rename_or_reuse_verified_inner(
+            &tmp_path,
+            &final_path,
+            &valid_sha,
+            false,
+            |_, _| Err(std::io::Error::from_raw_os_error(32)),
+            |p| fs::read(p),
+        )
         .unwrap_err();
-        assert_eq!(err.code, "SOLVER_CACHE_IO_ERROR");
+        assert_eq!(unix_epipe.code, "SOLVER_CACHE_IO_ERROR");
         assert!(!tmp_path.exists());
 
-        // 3. Missing final_path + PermissionDenied -> Err
+        // 3. Transient Windows NTFS STATUS_DELETE_PENDING / sharing lock on read_fn recovers cleanly
+        fs::write(&tmp_path, valid_bytes).unwrap();
+        let mut transient_reads = 0usize;
+        rename_or_reuse_verified_inner(
+            &tmp_path,
+            &final_path,
+            &valid_sha,
+            true,
+            |_, _| Err(std::io::Error::from_raw_os_error(5)),
+            |p| {
+                transient_reads += 1;
+                if transient_reads <= 2 {
+                    Err(std::io::Error::from_raw_os_error(32))
+                } else {
+                    fs::read(p)
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(transient_reads, 3);
+        assert!(!tmp_path.exists());
+
+        // 4. Pre-existing final_path with mismatched SHA-256 + PermissionDenied -> immediate Err (no retry)
+        fs::write(&final_path, b"TAMPERED_PAYLOAD").unwrap();
+        fs::write(&tmp_path, valid_bytes).unwrap();
+        let mut bad_sha_reads = 0usize;
+        let err = rename_or_reuse_verified_inner(
+            &tmp_path,
+            &final_path,
+            &valid_sha,
+            true,
+            |_, _| {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "Access is denied",
+                ))
+            },
+            |p| {
+                bad_sha_reads += 1;
+                fs::read(p)
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "SOLVER_CACHE_IO_ERROR");
+        assert_eq!(bad_sha_reads, 1);
+        assert!(!tmp_path.exists());
+
+        // 5. Missing final_path + PermissionDenied -> immediate Err (no retry on NotFound)
         let _ = fs::remove_file(&final_path);
         fs::write(&tmp_path, valid_bytes).unwrap();
-        let err2 = rename_or_reuse_verified_with(&tmp_path, &final_path, &valid_sha, |_, _| {
-            Err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                "Access is denied",
-            ))
-        })
+        let mut missing_reads = 0usize;
+        let err2 = rename_or_reuse_verified_inner(
+            &tmp_path,
+            &final_path,
+            &valid_sha,
+            true,
+            |_, _| {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "Access is denied",
+                ))
+            },
+            |p| {
+                missing_reads += 1;
+                fs::read(p)
+            },
+        )
         .unwrap_err();
         assert_eq!(err2.code, "SOLVER_CACHE_IO_ERROR");
+        assert_eq!(missing_reads, 1);
         assert!(!tmp_path.exists());
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn etxtbsy_retry_and_multi_entry_path_candidate_ordering_work() {
+        // 1. Transient ExecutableFileBusy (ETXTBSY) recovers within retry budget
+        let mut attempts = 0usize;
+        let res = run_z3_version_with_retry(|| {
+            attempts += 1;
+            if attempts <= 2 {
+                Err(std::io::Error::from(std::io::ErrorKind::ExecutableFileBusy))
+            } else {
+                Err(std::io::Error::from(std::io::ErrorKind::NotFound))
+            }
+        });
+        assert_eq!(res.unwrap_err().kind(), std::io::ErrorKind::NotFound);
+        assert_eq!(attempts, 3);
+
+        // 2. Persistent ExecutableFileBusy fails closed after retry cap
+        let mut stuck = 0usize;
+        let stuck_res = run_z3_version_with_retry(|| {
+            stuck += 1;
+            Err(std::io::Error::from(std::io::ErrorKind::ExecutableFileBusy))
+        });
+        assert_eq!(
+            stuck_res.unwrap_err().kind(),
+            std::io::ErrorKind::ExecutableFileBusy
+        );
+        assert_eq!(stuck, 11);
+
+        // 3. Multi-entry PATH discovery preserves all entries and prefers .exe on Windows
+        let tmp_dir = std::env::temp_dir().join(format!("pv-boot-path-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        let d1 = tmp_dir.join("d1");
+        let d2 = tmp_dir.join("d2");
+        fs::create_dir_all(&d1).unwrap();
+        fs::create_dir_all(&d2).unwrap();
+        fs::write(d1.join("z3"), b"shim").unwrap();
+        fs::write(d1.join("z3.exe"), b"pe").unwrap();
+        fs::write(d2.join("z3"), b"real").unwrap();
+
+        let win_cands = find_candidates_in_dirs(vec![d1.clone(), d2.clone()], "z3", true);
+        assert_eq!(
+            win_cands,
+            vec![d1.join("z3.exe"), d1.join("z3"), d2.join("z3")]
+        );
+        let unix_cands = find_candidates_in_dirs(vec![d1.clone(), d2.clone()], "z3", false);
+        assert_eq!(unix_cands, vec![d1.join("z3"), d2.join("z3")]);
 
         let _ = fs::remove_dir_all(&tmp_dir);
     }
