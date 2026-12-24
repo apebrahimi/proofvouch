@@ -25,7 +25,7 @@ jobs:
             target: aarch64-unknown-linux-gnu
             asset: proofvouch-linux-arm64
             bin: proofvouch
-          - os: macos-latest
+          - os: macos-15-intel
             target: aarch64-apple-darwin
             asset: proofvouch-darwin-arm64
             bin: proofvouch
