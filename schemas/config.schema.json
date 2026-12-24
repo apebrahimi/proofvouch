@@ -72,6 +72,22 @@
       },
       "default": [],
       "description": "Finding IDs to suppress in workspace runs."
+    },
+    "identity_columns": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "default": [],
+      "description": "Additional PostgreSQL column names to treat as tenant or owner identity keys during RLS isolation, NULL-bypass, and UPDATE-hijack proofs."
+    },
+    "admin_roles": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "default": [],
+      "description": "Additional privileged PostgreSQL admin/bypass roles to exclude from standard non-admin RLS tenant-isolation checks."
     }
   }
 }

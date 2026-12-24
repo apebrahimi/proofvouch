@@ -871,6 +871,20 @@ impl<'a> RlsLoweringCtx<'a> {
                         }
                     }
                 }
+                if dt.contains("int") || dt == "numeric" || dt == "serial" || dt == "bigserial" {
+                    if let KleeneVal::Scalar {
+                        val: sv,
+                        is_null,
+                        is_string_pool: true,
+                    } = val
+                    {
+                        return Ok(KleeneVal::Scalar {
+                            val: sv,
+                            is_null,
+                            is_string_pool: false,
+                        });
+                    }
+                }
                 Ok(val)
             }
             Expr::UnaryOp { op, expr: inner } => match op {
@@ -2214,10 +2228,373 @@ pub fn is_tenant_or_owner_column(col: &str) -> bool {
             | "author_id"
             | "created_by"
             | "profile_id"
+            | "team_id"
+            | "company_id"
+            | "project_id"
+            | "client_id"
+            | "member_id"
+            | "group_id"
+            | "business_id"
+            | "merchant_id"
+            | "store_id"
+            | "shop_id"
+            | "department_id"
+            | "creator_id"
+            | "owner_uid"
+            | "tenant_uid"
+            | "org_uid"
+            | "workspace_uid"
     )
 }
 
 pub fn is_public_visibility_column(col: &str, meta: &ColumnMeta) -> bool {
     meta.kind == ColScalarKind::Bool
         && matches!(col, "is_public" | "public" | "published" | "is_published")
+}
+
+/// Dynamically infers tenant/owner identity columns on `table` from its RLS policy ASTs:
+/// any non-boolean/non-timestamp column on `table` compared to a session identity expression
+/// (`auth.uid()`, `auth.jwt()`, `current_setting(...)`, `current_user`, `session_user`) or
+/// correlated into an `EXISTS` / `IN (SELECT ...)` membership subquery is inferred even if
+/// its column name is completely custom (e.g. `team_id`, `company_id`, `corp_uuid`).
+pub fn infer_policy_identity_columns(
+    table: &TableMeta,
+    schema: &RlsSchemaState,
+) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    let mut visited_fns = BTreeSet::new();
+    for pol in table.policies.values() {
+        if let Some(u) = &pol.using_expr {
+            collect_identity_cols_from_expr(u, table, schema, false, &mut visited_fns, &mut out);
+        }
+        if let Some(wc) = &pol.with_check_expr {
+            collect_identity_cols_from_expr(wc, table, schema, false, &mut visited_fns, &mut out);
+        }
+    }
+    out
+}
+
+fn is_candidate_identity_col(table: &TableMeta, col: &str) -> bool {
+    if let Some(meta) = table.columns.get(col) {
+        !matches!(meta.kind, ColScalarKind::Bool | ColScalarKind::Timestamp)
+    } else {
+        false
+    }
+}
+
+fn expr_references_session_identity(expr: &Expr) -> bool {
+    match expr {
+        Expr::Nested(inner)
+        | Expr::Cast { expr: inner, .. }
+        | Expr::UnaryOp { expr: inner, .. } => expr_references_session_identity(inner),
+        Expr::Identifier(id) => matches!(
+            id.value.to_ascii_lowercase().as_str(),
+            "current_user" | "current_role" | "session_user"
+        ),
+        Expr::Function(f) => {
+            let raw = f.name.to_string().to_ascii_lowercase();
+            let short = raw.split('.').next_back().unwrap_or(&raw);
+            if matches!(
+                (raw.as_str(), short),
+                ("auth.uid", _) | ("auth.jwt", _) | ("auth.role", _) | (_, "current_setting")
+            ) {
+                return true;
+            }
+            if let Ok(args) = extract_fn_args(&f.args) {
+                return args.iter().any(expr_references_session_identity);
+            }
+            false
+        }
+        Expr::BinaryOp { left, right, .. }
+        | Expr::IsDistinctFrom(left, right)
+        | Expr::IsNotDistinctFrom(left, right) => {
+            expr_references_session_identity(left) || expr_references_session_identity(right)
+        }
+        Expr::JsonAccess { value, .. } => expr_references_session_identity(value),
+        Expr::Case {
+            operand,
+            conditions,
+            else_result,
+            ..
+        } => {
+            operand
+                .as_deref()
+                .map(expr_references_session_identity)
+                .unwrap_or(false)
+                || conditions.iter().any(|cw| {
+                    expr_references_session_identity(&cw.condition)
+                        || expr_references_session_identity(&cw.result)
+                })
+                || else_result
+                    .as_deref()
+                    .map(expr_references_session_identity)
+                    .unwrap_or(false)
+        }
+        _ => false,
+    }
+}
+
+fn extract_outer_table_columns(expr: &Expr, table: &TableMeta, in_subquery: bool) -> Vec<String> {
+    let mut cols = Vec::new();
+    match expr {
+        Expr::Nested(inner) | Expr::Cast { expr: inner, .. } => {
+            cols.extend(extract_outer_table_columns(inner, table, in_subquery));
+        }
+        Expr::Identifier(id) => {
+            let name = id.value.to_ascii_lowercase();
+            if !in_subquery && is_candidate_identity_col(table, &name) {
+                cols.push(name);
+            }
+        }
+        Expr::CompoundIdentifier(parts) if parts.len() >= 2 => {
+            let col = parts.last().unwrap().value.to_ascii_lowercase();
+            let qual = parts[parts.len() - 2].value.to_ascii_lowercase();
+            if (qual == table.table || qual == table.qualified_name)
+                && is_candidate_identity_col(table, &col)
+            {
+                cols.push(col);
+            }
+        }
+        Expr::Function(f) => {
+            let raw = f.name.to_string().to_ascii_lowercase();
+            let short = raw.split('.').next_back().unwrap_or(&raw);
+            if matches!(
+                short,
+                "coalesce" | "nullif" | "lower" | "upper" | "btrim" | "trim"
+            ) {
+                if let Ok(args) = extract_fn_args(&f.args) {
+                    for a in &args {
+                        cols.extend(extract_outer_table_columns(a, table, in_subquery));
+                    }
+                }
+            }
+        }
+        Expr::Case {
+            operand,
+            conditions,
+            else_result,
+            ..
+        } => {
+            if let Some(op) = operand {
+                cols.extend(extract_outer_table_columns(op, table, in_subquery));
+            }
+            for cw in conditions {
+                cols.extend(extract_outer_table_columns(&cw.result, table, in_subquery));
+            }
+            if let Some(el) = else_result {
+                cols.extend(extract_outer_table_columns(el, table, in_subquery));
+            }
+        }
+        _ => {}
+    }
+    cols
+}
+
+fn collect_identity_cols_from_expr(
+    expr: &Expr,
+    table: &TableMeta,
+    schema: &RlsSchemaState,
+    in_subquery: bool,
+    visited_fns: &mut BTreeSet<String>,
+    out: &mut BTreeSet<String>,
+) {
+    match expr {
+        Expr::Nested(inner)
+        | Expr::UnaryOp { expr: inner, .. }
+        | Expr::IsNull(inner)
+        | Expr::IsNotNull(inner)
+        | Expr::IsTrue(inner)
+        | Expr::IsNotTrue(inner)
+        | Expr::IsFalse(inner)
+        | Expr::IsNotFalse(inner)
+        | Expr::Cast { expr: inner, .. } => {
+            collect_identity_cols_from_expr(inner, table, schema, in_subquery, visited_fns, out);
+        }
+        Expr::BinaryOp { left, op, right } => {
+            if matches!(op, BinaryOperator::Eq | BinaryOperator::NotEq) {
+                let left_cols = extract_outer_table_columns(left, table, in_subquery);
+                let right_cols = extract_outer_table_columns(right, table, in_subquery);
+                let left_sess = expr_references_session_identity(left);
+                let right_sess = expr_references_session_identity(right);
+                if right_sess || in_subquery {
+                    for c in &left_cols {
+                        out.insert(c.clone());
+                    }
+                }
+                if left_sess || in_subquery {
+                    for c in &right_cols {
+                        out.insert(c.clone());
+                    }
+                }
+            }
+            collect_identity_cols_from_expr(left, table, schema, in_subquery, visited_fns, out);
+            collect_identity_cols_from_expr(right, table, schema, in_subquery, visited_fns, out);
+        }
+        Expr::IsDistinctFrom(left, right) | Expr::IsNotDistinctFrom(left, right) => {
+            let left_cols = extract_outer_table_columns(left, table, in_subquery);
+            let right_cols = extract_outer_table_columns(right, table, in_subquery);
+            if expr_references_session_identity(right) || in_subquery {
+                for c in &left_cols {
+                    out.insert(c.clone());
+                }
+            }
+            if expr_references_session_identity(left) || in_subquery {
+                for c in &right_cols {
+                    out.insert(c.clone());
+                }
+            }
+            collect_identity_cols_from_expr(left, table, schema, in_subquery, visited_fns, out);
+            collect_identity_cols_from_expr(right, table, schema, in_subquery, visited_fns, out);
+        }
+        Expr::In {
+            expr: target,
+            target: in_target,
+            ..
+        } => {
+            match in_target {
+                InTarget::Subquery(subq) => {
+                    for c in extract_outer_table_columns(target, table, in_subquery) {
+                        out.insert(c);
+                    }
+                    collect_identity_cols_from_query(subq, table, schema, visited_fns, out);
+                }
+                InTarget::List(list) => {
+                    if list.iter().any(expr_references_session_identity) {
+                        for c in extract_outer_table_columns(target, table, in_subquery) {
+                            out.insert(c);
+                        }
+                    }
+                    for item in list {
+                        collect_identity_cols_from_expr(
+                            item,
+                            table,
+                            schema,
+                            in_subquery,
+                            visited_fns,
+                            out,
+                        );
+                    }
+                }
+                InTarget::Unnest(arr) if expr_references_session_identity(arr) => {
+                    for c in extract_outer_table_columns(target, table, in_subquery) {
+                        out.insert(c);
+                    }
+                }
+                _ => {}
+            }
+            collect_identity_cols_from_expr(target, table, schema, in_subquery, visited_fns, out);
+        }
+        Expr::AnyOp { left, right, .. } => {
+            if expr_references_session_identity(right) {
+                for c in extract_outer_table_columns(left, table, in_subquery) {
+                    out.insert(c);
+                }
+            }
+            if expr_references_session_identity(left) {
+                for c in extract_outer_table_columns(right, table, in_subquery) {
+                    out.insert(c);
+                }
+            }
+        }
+        Expr::Exists { subquery, .. } | Expr::Subquery(subquery) => {
+            collect_identity_cols_from_query(subquery, table, schema, visited_fns, out);
+        }
+        Expr::Case {
+            operand,
+            conditions,
+            else_result,
+            ..
+        } => {
+            if let Some(op) = operand {
+                collect_identity_cols_from_expr(op, table, schema, in_subquery, visited_fns, out);
+            }
+            for cw in conditions {
+                collect_identity_cols_from_expr(
+                    &cw.condition,
+                    table,
+                    schema,
+                    in_subquery,
+                    visited_fns,
+                    out,
+                );
+                collect_identity_cols_from_expr(
+                    &cw.result,
+                    table,
+                    schema,
+                    in_subquery,
+                    visited_fns,
+                    out,
+                );
+            }
+            if let Some(el) = else_result {
+                collect_identity_cols_from_expr(el, table, schema, in_subquery, visited_fns, out);
+            }
+        }
+        Expr::Function(f) => {
+            let raw = f.name.to_string().to_ascii_lowercase();
+            if let Ok(args) = extract_fn_args(&f.args) {
+                if let Some(func_meta) = schema.lookup_function(&raw) {
+                    // Any table column passed into a user-defined authorization helper function
+                    // (e.g. `is_team_member(team_id)`) is an identity boundary column.
+                    for a in &args {
+                        for c in extract_outer_table_columns(a, table, in_subquery) {
+                            out.insert(c);
+                        }
+                    }
+                    if visited_fns.insert(func_meta.qualified_name.clone()) {
+                        if let Some(body) = &func_meta.sql_body_expr {
+                            collect_identity_cols_from_expr(
+                                body,
+                                table,
+                                schema,
+                                true,
+                                visited_fns,
+                                out,
+                            );
+                        }
+                        visited_fns.remove(&func_meta.qualified_name);
+                    }
+                } else {
+                    for a in &args {
+                        collect_identity_cols_from_expr(
+                            a,
+                            table,
+                            schema,
+                            in_subquery,
+                            visited_fns,
+                            out,
+                        );
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_identity_cols_from_query(
+    q: &Query,
+    table: &TableMeta,
+    schema: &RlsSchemaState,
+    visited_fns: &mut BTreeSet<String>,
+    out: &mut BTreeSet<String>,
+) {
+    if let SetExpr::Select(sel) = q.body.as_ref() {
+        if let Some(selection) = &sel.selection {
+            collect_identity_cols_from_expr(selection, table, schema, true, visited_fns, out);
+        }
+        for twj in &sel.from {
+            for j in &twj.joins {
+                if let sqlparser::ast::JoinOperator::Inner(sqlparser::ast::JoinConstraint::On(e))
+                | sqlparser::ast::JoinOperator::LeftOuter(
+                    sqlparser::ast::JoinConstraint::On(e),
+                )
+                | sqlparser::ast::JoinOperator::Join(sqlparser::ast::JoinConstraint::On(e)) =
+                    &j.join_operator
+                {
+                    collect_identity_cols_from_expr(e, table, schema, true, visited_fns, out);
+                }
+            }
+        }
+    }
 }

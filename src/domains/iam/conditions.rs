@@ -335,11 +335,26 @@ impl IamDfaArenas {
             .unwrap_or("000099998888");
         let untrusted_external_principal = format!("arn:aws:iam::{untrusted_acct}:user/external");
 
-        // Seed canonical probe actions, resources, principals, and string tokens
+        // Seed canonical probe actions (including AWS IAM privilege-escalation catalog),
+        // resources, principals, and string tokens
         for a in [
             "iam:CreateAccessKey",
             "iam:PassRole",
             "sts:AssumeRole",
+            "iam:CreatePolicyVersion",
+            "iam:SetDefaultPolicyVersion",
+            "iam:AttachUserPolicy",
+            "iam:AttachRolePolicy",
+            "iam:AttachGroupPolicy",
+            "iam:PutUserPolicy",
+            "iam:PutRolePolicy",
+            "iam:PutGroupPolicy",
+            "iam:UpdateAssumeRolePolicy",
+            "iam:DeleteRolePermissionsBoundary",
+            "iam:DeleteUserPermissionsBoundary",
+            "iam:AddUserToGroup",
+            "iam:CreateLoginProfile",
+            "iam:UpdateLoginProfile",
             "s3:GetObject",
             "s3:PutObject",
             "s3:DeleteBucket",
@@ -363,6 +378,7 @@ impl IamDfaArenas {
             for r in [
                 format!("arn:aws:iam::{acct}:user/admin"),
                 format!("arn:aws:iam::{acct}:role/AdminRole"),
+                format!("arn:aws:iam::{acct}:policy/AdminPolicy"),
             ] {
                 push_unique(
                     &mut resource_specs,

@@ -80,6 +80,15 @@ pub fn classify_target(filename: &str, content: &str) -> RouteTarget {
             || content.contains("\"scp_policies\"")
             || content.contains("\"rcp_policies\"")
             || content.contains("\"vpce_policy\"")
+            || content.contains("\"planned_values\"")
+            || content.contains("\"resource_changes\"")
+            || content.contains("\"AWSTemplateFormatVersion\"")
+            || content.contains("\"AWS::IAM::")
+            || content.contains("\"AWS::S3::BucketPolicy\"")
+            || content.contains("\"AWS::SQS::QueuePolicy\"")
+            || content.contains("\"AWS::SNS::TopicPolicy\"")
+            || content.contains("\"AWS::KMS::Key\"")
+            || content.contains("\"AWS::Organizations::Policy\"")
         {
             return RouteTarget::IamJson;
         }

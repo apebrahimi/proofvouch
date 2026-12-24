@@ -68,6 +68,8 @@ pub struct FileConfig {
     pub complete_snapshot: bool,
     pub cross_check: bool,
     pub ignore_rules: Vec<String>,
+    pub identity_columns: Vec<String>,
+    pub admin_roles: Vec<String>,
 }
 
 impl Default for FileConfig {
@@ -83,6 +85,8 @@ impl Default for FileConfig {
             complete_snapshot: false,
             cross_check: false,
             ignore_rules: Vec::new(),
+            identity_columns: Vec::new(),
+            admin_roles: Vec::new(),
         }
     }
 }
@@ -105,6 +109,8 @@ pub struct VerifyConfig {
     pub emit_smt2_dir: Option<PathBuf>,
     pub cwd: PathBuf,
     pub ignore_rules: Vec<String>,
+    pub identity_columns: Vec<String>,
+    pub admin_roles: Vec<String>,
 }
 
 impl Default for VerifyConfig {
@@ -129,6 +135,8 @@ impl Default for VerifyConfig {
             emit_smt2_dir: None,
             cwd: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
             ignore_rules: fc.ignore_rules,
+            identity_columns: fc.identity_columns,
+            admin_roles: fc.admin_roles,
         }
     }
 }
@@ -155,6 +163,8 @@ impl VerifyConfig {
             cfg.complete_snapshot = parsed.complete_snapshot;
             cfg.cross_check = parsed.cross_check;
             cfg.ignore_rules = parsed.ignore_rules;
+            cfg.identity_columns = parsed.identity_columns;
+            cfg.admin_roles = parsed.admin_roles;
         }
         Ok(cfg)
     }

@@ -172,4 +172,88 @@ CREATE POLICY p_del ON public.projects FOR DELETE TO authenticated
             .iter()
             .any(|f| f.id == "RLS_PRIVILEGE_WIDENING"));
     }
+
+    #[test]
+    fn proves_and_catches_custom_tenant_columns_integer_settings_and_custom_pg_roles() {
+        let cfg = VerifyConfig::default();
+        let pool = SolverPool::new(&cfg, 1).unwrap();
+
+        // 1. Custom non-Supabase role `app_user` + `team_id` integer with `current_setting(...)::int`: SAFE -> PROVED
+        let safe_custom = r#"
+CREATE TABLE public.boards (
+    id integer PRIMARY KEY,
+    team_id integer NOT NULL,
+    title text
+);
+ALTER TABLE public.boards ENABLE ROW LEVEL SECURITY;
+CREATE POLICY boards_app_user ON public.boards
+    FOR ALL TO app_user
+    USING (team_id = current_setting('app.team_id', true)::int)
+    WITH CHECK (team_id = current_setting('app.team_id', true)::int);
+"#;
+        let env_safe = verify_sql_str("safe_custom.sql", safe_custom, &pool, &cfg);
+        assert_eq!(
+            env_safe.status,
+            ProofStatus::Proved,
+            "Expected safe custom role + int team_id to prove, got: {:?}",
+            env_safe.findings
+        );
+
+        // 2. Custom role `app_user` + `company_id` wildcard leak + `team_id` COALESCE NULL bypass + custom `corp_slug` UPDATE hijack
+        let buggy_custom = r#"
+CREATE TABLE public.accounts (
+    id uuid PRIMARY KEY,
+    company_id uuid NOT NULL,
+    team_id uuid,
+    corp_slug text NOT NULL
+);
+ALTER TABLE public.accounts ENABLE ROW LEVEL SECURITY;
+CREATE POLICY acc_select ON public.accounts
+    FOR SELECT TO app_user
+    USING (COALESCE(team_id, auth.uid()) = auth.uid());
+CREATE POLICY acc_update ON public.accounts
+    FOR UPDATE TO app_user
+    USING (corp_slug = current_setting('app.corp_slug', true))
+    WITH CHECK (true);
+"#;
+        let env_bug = verify_sql_str("buggy_custom.sql", buggy_custom, &pool, &cfg);
+        assert_eq!(env_bug.status, ProofStatus::Counterexample);
+        let ids: Vec<&str> = env_bug.findings.iter().map(|f| f.id.as_str()).collect();
+        assert!(
+            ids.contains(&"RLS_NULL_BYPASS"),
+            "missing RLS_NULL_BYPASS on team_id for app_user: {ids:?}"
+        );
+        assert!(
+            ids.contains(&"RLS_UPDATE_TENANT_HIJACK"),
+            "missing RLS_UPDATE_TENANT_HIJACK on AST-inferred corp_slug for app_user: {ids:?}"
+        );
+        assert!(
+            ids.contains(&"RLS_USING_TRUE_WILDCARD"),
+            "missing RLS_USING_TRUE_WILDCARD on app_user: {ids:?}"
+        );
+
+        // 3. Diff widening on custom role `TO app_user` MUST NOT be silently skipped!
+        let old_custom = r#"
+CREATE TABLE public.tickets (id uuid PRIMARY KEY, company_id uuid NOT NULL, archived boolean NOT NULL);
+ALTER TABLE public.tickets ENABLE ROW LEVEL SECURITY;
+CREATE POLICY t_app ON public.tickets FOR SELECT TO app_user
+    USING (company_id = current_setting('app.company_id', true)::uuid AND archived = false);
+"#;
+        let new_custom = r#"
+CREATE TABLE public.tickets (id uuid PRIMARY KEY, company_id uuid NOT NULL, archived boolean NOT NULL);
+ALTER TABLE public.tickets ENABLE ROW LEVEL SECURITY;
+CREATE POLICY t_app ON public.tickets FOR SELECT TO app_user
+    USING (company_id = current_setting('app.company_id', true)::uuid);
+"#;
+        let env_diff = verify_sql_diff_strs("tickets.sql", old_custom, new_custom, &pool, &cfg);
+        assert_eq!(env_diff.status, ProofStatus::Counterexample);
+        assert!(
+            env_diff
+                .findings
+                .iter()
+                .any(|f| f.id == "RLS_PRIVILEGE_WIDENING"),
+            "missing RLS_PRIVILEGE_WIDENING for custom role app_user: {:?}",
+            env_diff.findings
+        );
+    }
 }

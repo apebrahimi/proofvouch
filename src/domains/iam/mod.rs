@@ -2,6 +2,7 @@ pub mod conditions;
 pub mod eval;
 pub mod model;
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
@@ -18,10 +19,21 @@ pub fn verify_iam_str(
     cfg: &VerifyConfig,
 ) -> VerificationEnvelope {
     match parse_iam_json(file_label, raw_json) {
-        Ok(ParsedIamInput::NotIamJson) => {
-            VerificationEnvelope::passthrough("JSON document is not an AWS IAM policy or bundle.")
-        }
+        Ok(ParsedIamInput::NotIamJson) => VerificationEnvelope::passthrough(
+            "JSON document is not an AWS IAM policy, bundle, Terraform plan, or CloudFormation template.",
+        ),
         Ok(ParsedIamInput::Bundle(bundle)) => verify_iam_bundle(file_label, &bundle, pool, cfg),
+        Ok(ParsedIamInput::NamedBundles(bundles)) => {
+            let mut findings = Vec::new();
+            let mut obligations = Vec::new();
+            for (res_name, bundle) in &bundles {
+                let label = format!("{file_label}::{res_name}");
+                let env = verify_iam_bundle(&label, bundle, pool, cfg);
+                findings.extend(env.findings);
+                obligations.extend(env.obligations);
+            }
+            VerificationEnvelope::from_parts(findings, obligations)
+        }
         Err(err) => VerificationEnvelope::error(
             "IAM_JSON_PARSE_ERROR",
             file_label,
@@ -64,7 +76,34 @@ pub fn verify_iam_diff_strs(
         (ParsedIamInput::Bundle(ob), ParsedIamInput::Bundle(nb)) => {
             verify_iam_diff(file_label, &ob, &nb, pool, cfg)
         }
+        (ParsedIamInput::NamedBundles(old_list), ParsedIamInput::NamedBundles(new_list)) => {
+            let old_map: BTreeMap<String, _> = old_list.into_iter().collect();
+            let mut findings = Vec::new();
+            let mut obligations = Vec::new();
+            for (res_name, nb) in new_list {
+                let label = format!("{file_label}::{res_name}");
+                let env = if let Some(ob) = old_map.get(&res_name) {
+                    verify_iam_diff(&label, ob, &nb, pool, cfg)
+                } else {
+                    verify_iam_bundle(&label, &nb, pool, cfg)
+                };
+                findings.extend(env.findings);
+                obligations.extend(env.obligations);
+            }
+            VerificationEnvelope::from_parts(findings, obligations)
+        }
         (_, ParsedIamInput::Bundle(nb)) => verify_iam_bundle(file_label, &nb, pool, cfg),
+        (_, ParsedIamInput::NamedBundles(new_list)) => {
+            let mut findings = Vec::new();
+            let mut obligations = Vec::new();
+            for (res_name, nb) in new_list {
+                let label = format!("{file_label}::{res_name}");
+                let env = verify_iam_bundle(&label, &nb, pool, cfg);
+                findings.extend(env.findings);
+                obligations.extend(env.obligations);
+            }
+            VerificationEnvelope::from_parts(findings, obligations)
+        }
         _ => VerificationEnvelope::passthrough("JSON document is not an AWS IAM policy."),
     }
 }
@@ -149,5 +188,147 @@ mod tests {
             "{ids:?}"
         );
         assert!(ids.contains(&"IAM_FOR_ALL_VALUES_EMPTY_BYPASS"), "{ids:?}");
+    }
+
+    #[test]
+    fn verifies_terraform_plan_json_cfn_templates_and_privesc_catalog() {
+        let cfg = VerifyConfig::default();
+        let pool = SolverPool::new(&cfg, 1).unwrap();
+
+        // 1. Targeted privilege-escalation actions (`AttachRolePolicy`, `DeleteRolePermissionsBoundary`) caught
+        let privesc_json = r#"{
+          "Version": "2012-10-17",
+          "Statement": [{
+            "Effect": "Allow",
+            "Action": ["iam:AttachRolePolicy", "iam:DeleteRolePermissionsBoundary"],
+            "Resource": "*"
+          }]
+        }"#;
+        let pe = verify_iam_str("privesc.json", privesc_json, &pool, &cfg);
+        assert_eq!(pe.status, ProofStatus::Counterexample);
+        assert!(
+            pe.findings
+                .iter()
+                .any(|f| f.id == "IAM_PRIVILEGE_ESCALATION"),
+            "expected IAM_PRIVILEGE_ESCALATION, got: {:?}",
+            pe.findings
+        );
+
+        // 2. Terraform `terraform show -json`: Role with `*` clamped by Permissions Boundary -> PROVED
+        let tf_safe = r#"{
+          "format_version": "1.2",
+          "planned_values": {
+            "root_module": {
+              "resources": [
+                {
+                  "address": "aws_iam_policy.boundary",
+                  "type": "aws_iam_policy",
+                  "values": {
+                    "name": "app-boundary",
+                    "arn": "arn:aws:iam::111122223333:policy/app-boundary",
+                    "policy": "{\"Version\":\"2012-10-17\",\"Statement\":[{\"Effect\":\"Allow\",\"Action\":\"s3:GetObject\",\"Resource\":\"arn:aws:s3:::acme-data/*\"}]}"
+                  }
+                },
+                {
+                  "address": "aws_iam_role.worker",
+                  "type": "aws_iam_role",
+                  "values": {
+                    "name": "worker-role",
+                    "permissions_boundary": "arn:aws:iam::111122223333:policy/app-boundary",
+                    "assume_role_policy": "{\"Version\":\"2012-10-17\",\"Statement\":[{\"Effect\":\"Allow\",\"Principal\":{\"Service\":\"ecs-tasks.amazonaws.com\"},\"Action\":\"sts:AssumeRole\"}]}"
+                  }
+                },
+                {
+                  "address": "aws_iam_role_policy.worker_inline",
+                  "type": "aws_iam_role_policy",
+                  "values": {
+                    "role": "worker-role",
+                    "policy": "{\"Version\":\"2012-10-17\",\"Statement\":[{\"Effect\":\"Allow\",\"Action\":\"*\",\"Resource\":\"*\"}]}"
+                  }
+                }
+              ]
+            }
+          }
+        }"#;
+        let tf_safe_env = verify_iam_str("plan.json", tf_safe, &pool, &cfg);
+        assert_eq!(
+            tf_safe_env.status,
+            ProofStatus::Proved,
+            "Expected Terraform role clamped by permissions_boundary to prove, got: {:?}",
+            tf_safe_env.findings
+        );
+
+        // 3. Terraform diff: dropping the permissions_boundary in plan v2 -> IAM_PRIVILEGE_WIDENING + IAM_WILDCARD_ADMIN
+        let tf_widened = tf_safe.replace(
+            "\"permissions_boundary\": \"arn:aws:iam::111122223333:policy/app-boundary\",",
+            "\"permissions_boundary\": null,",
+        );
+        let tf_diff_env = verify_iam_diff_strs("plan.json", tf_safe, &tf_widened, &pool, &cfg);
+        assert_eq!(tf_diff_env.status, ProofStatus::Counterexample);
+        let dids: Vec<&str> = tf_diff_env.findings.iter().map(|f| f.id.as_str()).collect();
+        assert!(
+            dids.contains(&"IAM_PRIVILEGE_WIDENING"),
+            "expected IAM_PRIVILEGE_WIDENING on Terraform plan diff: {dids:?}"
+        );
+        assert!(
+            dids.contains(&"IAM_WILDCARD_ADMIN"),
+            "expected IAM_WILDCARD_ADMIN after boundary removal: {dids:?}"
+        );
+
+        // 4. AWS CloudFormation / CDK synth JSON with Fn::Sub + public S3 bucket + role escalation
+        let cfn_template = r#"{
+          "AWSTemplateFormatVersion": "2010-09-09",
+          "Resources": {
+            "DataBucketPolicy": {
+              "Type": "AWS::S3::BucketPolicy",
+              "Properties": {
+                "PolicyDocument": {
+                  "Version": "2012-10-17",
+                  "Statement": [{
+                    "Effect": "Allow",
+                    "Principal": "*",
+                    "Action": "s3:GetObject",
+                    "Resource": { "Fn::Sub": "arn:aws:s3:::${DataBucket}/*" }
+                  }]
+                }
+              }
+            },
+            "DeployRole": {
+              "Type": "AWS::IAM::Role",
+              "Properties": {
+                "AssumeRolePolicyDocument": {
+                  "Version": "2012-10-17",
+                  "Statement": [{
+                    "Effect": "Allow",
+                    "Principal": { "AWS": { "Fn::Sub": "arn:aws:iam::${AWS::AccountId}:root" } },
+                    "Action": "sts:AssumeRole"
+                  }]
+                },
+                "Policies": [{
+                  "PolicyName": "Escalator",
+                  "PolicyDocument": {
+                    "Version": "2012-10-17",
+                    "Statement": [{
+                      "Effect": "Allow",
+                      "Action": "iam:UpdateAssumeRolePolicy",
+                      "Resource": "*"
+                    }]
+                  }
+                }]
+              }
+            }
+          }
+        }"#;
+        let cfn_env = verify_iam_str("stack.template.json", cfn_template, &pool, &cfg);
+        assert_eq!(cfn_env.status, ProofStatus::Counterexample);
+        let cids: Vec<&str> = cfn_env.findings.iter().map(|f| f.id.as_str()).collect();
+        assert!(
+            cids.contains(&"IAM_PUBLIC_RESOURCE_EXPOSURE"),
+            "missing public S3 bucket finding in CFN: {cids:?}"
+        );
+        assert!(
+            cids.contains(&"IAM_PRIVILEGE_ESCALATION"),
+            "missing UpdateAssumeRolePolicy escalation in CFN: {cids:?}"
+        );
     }
 }

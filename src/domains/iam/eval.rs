@@ -667,6 +667,93 @@ pub fn verify_iam_bundle(
         }
     }
 
+    // Proof 3b: AWS IAM Privilege Escalation Action Catalog (`IAM_PRIVILEGE_ESCALATION`)
+    // Checks 13 canonical IAM escalation vectors (policy attachment, inline policy mutation,
+    // trust policy backdoor, permissions-boundary deletion, default policy version takeover,
+    // group membership escalation, login profile creation) through the full 6-layer formula.
+    let already_wildcard_admin = findings.iter().any(|f| f.id == "IAM_WILDCARD_ADMIN");
+    if !already_wildcard_admin && !cfg.is_rule_ignored("IAM_PRIVILEGE_ESCALATION") {
+        let mut ob = SmtObligation::new("iam_privilege_escalation");
+        let mut ctx = IamRequestCtx::new(&arenas, &mut ob);
+        if let Ok(eff) = lower_6_layer_allow_ext(bundle, &mut ctx, false) {
+            let privesc_actions = [
+                "iam:CreatePolicyVersion",
+                "iam:SetDefaultPolicyVersion",
+                "iam:AttachUserPolicy",
+                "iam:AttachRolePolicy",
+                "iam:AttachGroupPolicy",
+                "iam:PutUserPolicy",
+                "iam:PutRolePolicy",
+                "iam:PutGroupPolicy",
+                "iam:UpdateAssumeRolePolicy",
+                "iam:DeleteRolePermissionsBoundary",
+                "iam:DeleteUserPermissionsBoundary",
+                "iam:AddUserToGroup",
+                "iam:CreateLoginProfile",
+                "iam:UpdateLoginProfile",
+            ];
+            let act_disj: Vec<SmtExpr> = privesc_actions
+                .iter()
+                .filter_map(|a| {
+                    arenas.action_idx(&PatternSpec::Exact {
+                        value: (*a).to_string(),
+                        case_insensitive: true,
+                    })
+                })
+                .map(|idx| arenas.action_part.match_expr_single("req__action", idx))
+                .collect();
+            let target_arns = [
+                format!("arn:aws:iam::{}:user/admin", bundle.principal_account),
+                format!("arn:aws:iam::{}:role/AdminRole", bundle.principal_account),
+                format!(
+                    "arn:aws:iam::{}:policy/AdminPolicy",
+                    bundle.principal_account
+                ),
+            ];
+            let res_disj: Vec<SmtExpr> = target_arns
+                .iter()
+                .filter_map(|r| {
+                    arenas.resource_idx(&PatternSpec::Exact {
+                        value: r.clone(),
+                        case_insensitive: false,
+                    })
+                })
+                .map(|idx| arenas.resource_part.match_expr_single("req__resource", idx))
+                .collect();
+            if !act_disj.is_empty() && !res_disj.is_empty() {
+                for (kid, pretty) in ctx.key_pretty_names.clone() {
+                    if pretty.contains("multifactorauthpresent")
+                        || pretty.contains("permissionsboundary")
+                        || pretty.contains("principalorgid")
+                    {
+                        ctx.ob
+                            .assert(SmtExpr::not(SmtExpr::var(format!("ctx__{kid}__present"))));
+                    }
+                }
+                ctx.ob.assert(SmtExpr::and(vec![
+                    eff,
+                    SmtExpr::or(act_disj),
+                    SmtExpr::or(res_disj),
+                ]));
+                dispatch_iam_proof(
+                    pool,
+                    cfg,
+                    &ctx,
+                    "iam_privilege_escalation".to_string(),
+                    file_label.to_string(),
+                    "no_unconditioned_iam_privilege_escalation",
+                    "IAM_PRIVILEGE_ESCALATION",
+                    Severity::Critical,
+                    "Policy grants an unconditioned AWS IAM privilege-escalation action (e.g. AttachRolePolicy, PutRolePolicy, CreatePolicyVersion, UpdateAssumeRolePolicy, or DeleteRolePermissionsBoundary)".to_string(),
+                    "Remove self-modifying IAM permissions, scope `Resource` away from privileged roles/policies, or enforce an `iam:PermissionsBoundary` / SCP / MFA guardrail.".to_string(),
+                    first_span.clone(),
+                    &mut findings,
+                    &mut obligations,
+                );
+            }
+        }
+    }
+
     // Proof 4 & 5: Statement-guided Z3 proofs for `StringNotEquals` missing-key bypass & `ForAllValues` empty-context bypass!
     for doc in all_docs_in_bundle(bundle) {
         for (s_idx, st) in doc.statements.iter().enumerate() {
