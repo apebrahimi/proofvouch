@@ -14,7 +14,7 @@ categories = ["command-line-utilities", "development-tools"]
 [dependencies]
 hex = "0.4"
 oxc_allocator = "0.163.0"
-oxc_ast = "0.163.0"
+oxc_ast = "0.164.0"
 oxc_parser = "0.163.0"
 oxc_span = "0.163.0"
 regex-automata = { version = "0.4.19", default-features = false, features = ["std", "syntax", "dfa-build", "dfa-search"] }
